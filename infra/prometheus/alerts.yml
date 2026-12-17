@@ -13,7 +13,7 @@ groups:
           description: "node_exporter on {{ $labels.instance }} has been unreachable for 1 minute"
 
       - alert: DiskSpaceLow
-        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.*"} / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.*"}) < 0.10
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.*|overlay|squashfs|nsfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.*|overlay|squashfs|nsfs"}) < 0.10
         for: 5m
         labels:
           severity: warning

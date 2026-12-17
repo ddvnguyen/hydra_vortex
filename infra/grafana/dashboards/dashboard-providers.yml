@@ -18,4 +18,4 @@ providers:
     allowUiUpdates: false
     updateIntervalSeconds: 30
     options:
-      path: /var/lib/grafana/dashboards/infra
+      path: /var/lib/grafana/dashboards-infra

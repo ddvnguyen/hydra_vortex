@@ -14,6 +14,8 @@ scrape_configs:
           instance: ddv-server-00
           role: node
 
+  # node_exporter on cachyos-server-01 is installed unprivileged (user systemd
+  # unit, port 9100) via infra/node-exporter/install-server01.sh.
   - job_name: node-exporter-server-01
     static_configs:
       - targets: ["100.108.233.103:9100"]
