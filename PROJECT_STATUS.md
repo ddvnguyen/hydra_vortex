@@ -81,6 +81,17 @@ via OCI registry (ghcr.io) with 2-layer YAML config.
 | `0x44 SET_EXPERT_MODE` | ✅ Implemented | COMBINED mode activation |
 | `0x46 EnginePipelineAttach` | ✅ Implemented | PIPELINE mode activation |
 
+### Hydra V2 POC-1 (feature branch `agent/engineer/hydr6-completion`)
+| Component | Status | Location |
+|-----------|--------|----------|
+| V2 wire structs + UDS transport | ✅ Implemented (HYDR-5) | `src/core/Hydra.Shared/V2/`, `RpcClient`/`RpcServer` UDS |
+| `llama-shim` (unmodified upstream `libllama.so`) | ✅ Implemented (HYDR-6) | `engines/llama-shim/` |
+| `Hydra.Head` worker + V2 RPC bridge | ✅ Implemented | `src/core/Hydra.Head/HydraHeadWorker.cs`, `HeadRpcServer.cs` |
+| `StrataPipeAdapter` (native `strata --serve` stdio) | ✅ Implemented (HYDR-8; host gate selects `llama-shim` fallback) | `src/core/Hydra.Head/StrataPipeAdapter.cs` |
+| Hermetic stdio protocol + token-ID parity tests | ✅ Implemented | `src/core/Tests.Shared/StrataPipeProtocolTests.cs`, `TokenIdEqualityTests.cs` |
+
+Verified 2026-12-17: `dotnet build src/Hydra.sln -c Release` 0 errors; `Tests.Shared` 76/76 and `Tests.Core` 586/586 pass. Token-ID parity passes against real `/mnt/SSD/llama-cpp-qwen4/bin/libllama.so` (vocab-only `Qwen3.5-4B-UD-Q5_K_XL.gguf`).
+
 ### Model Config (models.json)
 | Model Alias | Mode | GPUs | Status |
 |-------------|------|------|--------|

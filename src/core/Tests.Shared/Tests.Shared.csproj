@@ -25,6 +25,8 @@
          logic inline in the test — see PR #528 review, bugs re: tautological
          HTTP/RPC parity assertions. -->
     <ProjectReference Include="..\Hydra.Core\Hydra.Core.csproj" />
+    <!-- HYDR-8: hermetic stdio protocol tests exercise the real StrataPipeAdapter. -->
+    <ProjectReference Include="..\Hydra.Head\Hydra.Head.csproj" />
   </ItemGroup>
 
 </Project>

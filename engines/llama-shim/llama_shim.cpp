@@ -9,6 +9,8 @@
 //   request : 16B {u16 magic=0x4859, u8 op, u8 flags, u16 keyLen, u64 payloadLen, u16 traceLen}
 //             + key + payload + trace
 //   response: 12B {u8 status, u24 metaLen, u64 payloadLen} + meta + payload
+//   stream  : [u32 frameLen][28B TokenEventPayload + text bytes] per token,
+//             terminated by [u32 frameLen=0] end-of-stream marker.
 //
 // Opcodes (V2 space 0x50-0x56 + engine info 0x41):
 //   0x41 ENGINE_INFO  — payload empty; response meta = JSON model info
@@ -16,6 +18,7 @@
 //                       key = request id (decimal string). Streams token events as
 //                       [u32 len][HydraV2TokenEvent 28B + UTF-8 text] frames.
 //   0x55 ABORT        — payload = HydraV2Abort (9B); cancels in-flight decode
+//   0x56 SLOT_EVICT   — payload = HydraV2SlotEvict (17B); ignored (no slot tracking in shim)
 //
 // A POSIX shared-memory ring buffer (shm_open) mirrors every token event for
 // low-latency side-channel reads. The UDS stream is authoritative.
@@ -33,6 +36,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -145,11 +149,14 @@ static bool write_all(int fd, const void * buf, size_t n) {
 }
 
 // ---------------------------------------------------------------------------
-// Globals
+// Globals — protected by g_engine_mutex. The shim accepts multiple UDS
+// connections but serializes all decode work through a single lock because
+// llama_context is not thread-safe.
 // ---------------------------------------------------------------------------
 static std::atomic<bool> g_abort_requested{false};
 static std::atomic<uint64_t> g_abort_request_id{0};
 static std::atomic<bool> g_running{true};
+static std::mutex g_engine_mutex;          // guards g_ctx / g_sampler / KV state
 
 static llama_model  * g_model   = nullptr;
 static llama_context * g_ctx    = nullptr;
@@ -160,6 +167,7 @@ static void handle_sigint(int) { g_running = false; }
 
 // ---------------------------------------------------------------------------
 // Decode loop for one request. Streams token events back over the client fd.
+// Caller MUST hold g_engine_mutex.
 // ---------------------------------------------------------------------------
 static bool run_request(int client_fd, uint64_t request_id, const std::string & prompt,
                         uint32_t max_tokens) {
@@ -172,21 +180,33 @@ static bool run_request(int client_fd, uint64_t request_id, const std::string & 
         return false;
     }
     tokens.resize(size_t(n_prompt));
+    fprintf(stderr, "[shim] tokenized: n_prompt=%d\n", n_prompt);
 
     // --- prefill: decode the whole prompt in one batch --------------------
-    // Use deprecated llama_batch for simplicity; symbols confirmed in upstream .so.
-    std::vector<llama_pos> pos{n_prompt};
+    // llama_batch is deprecated but symbols confirmed in upstream .so; n_seq_id
+    // and seq_id must be provided for single-sequence batches (seq_id = 0).
+    // FIX: pos must be sized n_prompt, NOT braced-init {n_prompt} which creates
+    // a 1-element vector (UB for prompts > 1 token).
+    std::vector<llama_pos> pos(n_prompt);
     for (size_t i = 0; i < tokens.size(); ++i) pos[i] = llama_pos(i);
+    std::vector<int32_t>   n_seq_id_vec(tokens.size(), 1);
+    std::vector<llama_seq_id> seq_id_vec(tokens.size(), 0);
+    std::vector<llama_seq_id *> seq_id_ptrs(tokens.size());
+    for (size_t i = 0; i < tokens.size(); ++i) seq_id_ptrs[i] = &seq_id_vec[i];
 
     llama_batch batch{};
     batch.n_tokens = (int32_t)tokens.size();
     batch.token    = tokens.data();
     batch.pos      = pos.data();
-    batch.n_seq_id = nullptr;   // single sequence (seq_id = 0 implied)
-    batch.seq_id   = nullptr;
-    batch.logits   = nullptr;
+    batch.n_seq_id = n_seq_id_vec.data();
+    batch.seq_id   = seq_id_ptrs.data();
+    // FIX: request logits for the LAST prompt token so the first decode//step has valid logits for sampling.
+    std::vector<int8_t> logits_vec(tokens.size(), 0);
+    logits_vec.back() = 1;
+    batch.logits   = logits_vec.data();
 
-    int ret = llama_decode(g_ctx, batch);
+    fprintf(stderr, "[shim] calling prefill llama_decode n_tokens=%d\n", batch.n_tokens);
+    int ret = llama_decode(g_ctx, batch); fprintf(stderr, "[shim] prefill ret=%d\n", ret);
     if (ret != 0) {
         fprintf(stderr, "[shim] prefill decode failed (%d)\n", ret);
         return false;
@@ -253,12 +273,16 @@ static bool run_request(int client_fd, uint64_t request_id, const std::string & 
         shm_publish(ev, text_len, piece.c_str());
 
         // Feed the token back for the next step.
+        llama_token tok = next;
+        llama_seq_id sid = 0;
+        llama_seq_id * sid_ptr = &sid;
+        int32_t nsid = 1;
         llama_batch step{};
         step.n_tokens = 1;
-        step.token    = &next;
+        step.token    = &tok;
         step.pos      = nullptr;  // auto-tracked by llama_decode
-        step.n_seq_id = nullptr;
-        step.seq_id   = nullptr;
+        step.n_seq_id = &nsid;
+        step.seq_id   = &sid_ptr;
         step.logits   = nullptr;
         ret = llama_decode(g_ctx, step);
         if (ret != 0) { fprintf(stderr, "[shim] decode step failed (%d)\n", ret); return false; }
@@ -309,19 +333,30 @@ static void handle_client(int client_fd) {
             continue;
         }
 
-        if (op == 0x53) { // EXEC_REQUEST
+        if (op == 0x53) { fprintf(stderr, "[shim] EXEC_REQUEST op=0x53 key_len=%u payload_len=%llu trace_len=%u\n", key_len, (unsigned long long)payload_len, trace_len); // EXEC_REQUEST
             if (payload_len < 28) {
                 uint8_t rh[12] = {5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // BadRequest
                 write_all(client_fd, rh, sizeof(rh));
                 continue;
             }
-            uint64_t request_id = strtoull((const char *)key.data(), nullptr, 10);
+            // FIX: key is a raw byte vector with no NUL terminator; use a
+            // bounded copy before strtoull to avoid overrunning the buffer.
+            std::string key_str((const char *)key.data(), key_len);
+            uint64_t request_id = strtoull(key_str.c_str(), nullptr, 10);
             uint32_t max_tokens = get_u32(payload.data() + 16);
             std::string prompt((const char *)trace.data(), trace_len);
 
             // Streaming response header: status Ok, metaLen 0, payloadLen 0.
             uint8_t rh[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             if (!write_all(client_fd, rh, sizeof(rh))) break;
+
+            // Serialize engine access and reset KV between requests.
+            fprintf(stderr, "[shim] acquiring engine mutex\n"); std::lock_guard<std::mutex> lock(g_engine_mutex); fprintf(stderr, "[shim] engine mutex acquired\n");
+
+            // FIX: clear KV memory before each request so consecutive requests
+            // don't accumulate stale state.
+            llama_memory_t mem = llama_get_memory(g_ctx);
+            if (mem) llama_memory_clear(mem, true);
 
             run_request(client_fd, request_id, prompt, max_tokens);
             continue;
@@ -332,6 +367,12 @@ static void handle_client(int client_fd) {
             if (payload_len >= 9) request_id = get_u64(payload.data());
             g_abort_request_id.store(request_id, std::memory_order_relaxed);
             g_abort_requested.store(true, std::memory_order_release);
+            uint8_t rh[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+            write_all(client_fd, rh, sizeof(rh));
+            continue;
+        }
+
+        if (op == 0x56) { // SLOT_EVICT — acknowledged but no slot tracking in shim
             uint8_t rh[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             write_all(client_fd, rh, sizeof(rh));
             continue;
