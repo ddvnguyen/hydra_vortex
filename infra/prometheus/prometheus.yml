@@ -36,7 +36,23 @@ scrape_configs:
           - https://dsh-z.ddvnguyen.com
           - https://dsh-v.ddvnguyen.com
           - https://multica.ddvnguyen.com
-          - http://100.108.233.103:8443
+        labels:
+          role: probe
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: localhost:9115
+
+  - job_name: blackbox-https-incus
+    metrics_path: /probe
+    params:
+      module: [http_2xx_insecure]
+    static_configs:
+      - targets:
+          - https://100.108.233.103:8443
         labels:
           role: probe
     relabel_configs:
