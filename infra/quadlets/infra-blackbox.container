@@ -1,0 +1,22 @@
+[Unit]
+Description=Blackbox Exporter — HTTP probes for infra
+BindsTo=infra-host-pod.service
+After=infra-host-pod.service
+
+[Container]
+ContainerName=infra-blackbox
+Image=prom/blackbox-exporter:latest
+Pod=infra-host.pod
+Volume=/mnt/WorkDisk/Workplace/hydra_vortex/infra/blackbox/blackbox.yml:/etc/blackbox_exporter/config.yml:ro
+Exec=--config.file=/etc/blackbox_exporter/config.yml
+HealthCmd=wget -q -O /dev/null http://localhost:9115/-/healthy
+HealthInterval=15s
+HealthRetries=3
+HealthStartPeriod=5s
+HealthTimeout=5s
+
+[Service]
+Restart=on-failure
+
+[Install]
+WantedBy=default.target
