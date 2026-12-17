@@ -1,75 +1,103 @@
 global:
-  scrape_interval: 10s
-  evaluation_interval: 10s
+  scrape_interval: 15s
+  evaluation_interval: 15s
 
 rule_files:
   - alerts.yml
 
 scrape_configs:
-  - job_name: hydra-core-debug
-    static_configs:
-      - targets: ["localhost:9501"]
-        labels:
-          component: hydra-core
-
-  - job_name: hydra-core-api
-    static_configs:
-      - targets: ["localhost:9000"]
-        labels:
-          component: hydra-core
-
-  - job_name: hydra-llama-rtx
-    metrics_path: /metrics
-    static_configs:
-      - targets: ["localhost:8080"]
-        labels:
-          component: llama-server
-          node: rtx
-
-  - job_name: hydra-llama-rtx3060
-    metrics_path: /metrics
-    static_configs:
-      - targets: ["localhost:8081"]
-        labels:
-          component: llama-server
-          node: rtx3060
-
-  - job_name: hydra-llama-p100
-    metrics_path: /metrics
-    static_configs:
-      - targets: ["192.168.122.21:8086"]
-        labels:
-          component: llama-server
-          node: p100
-
-  # hydra-head exposes /status + /health as JSON, not Prometheus metrics.
-  # Monitor llama-server health via Hydra.Core's hydra_agent_llama_healthy metric instead.
-
-  - job_name: hydra-node
+  # ── Infra: node exporters ──────────────────────────────────────────
+  - job_name: node-exporter-ddv-server-00
     static_configs:
       - targets: ["localhost:9100"]
         labels:
-          component: node
+          instance: ddv-server-00
+          role: node
 
-  - job_name: hydra-gpu
-    metrics_path: /metrics
+  - job_name: node-exporter-server-01
     static_configs:
-      - targets: ["localhost:9835"]
+      - targets: ["100.108.233.103:9100"]
         labels:
-          component: gpu
-          node: rtx
+          instance: cachyos-server-01
+          role: node
 
-  - job_name: hydra-node-p100
+  # ── Infra: blackbox probes ─────────────────────────────────────────
+  - job_name: blackbox-http
+    metrics_path: /probe
+    params:
+      module: [http_2xx]
     static_configs:
-      - targets: ["192.168.122.21:9100"]
+      - targets:
+          - https://portal.ddvnguyen.com
+          - https://grafana.ddvnguyen.com
+          - https://freebuff.ddvnguyen.com
+          - https://server.ddvnguyen.com
+          - https://dsh-x.ddvnguyen.com
+          - https://dsh-z.ddvnguyen.com
+          - https://dsh-v.ddvnguyen.com
+          - https://multica.ddvnguyen.com
+          - http://100.108.233.103:8443
         labels:
-          component: node
-          node: p100
+          role: probe
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: localhost:9115
 
-  - job_name: hydra-gpu-p100
-    metrics_path: /metrics
-    static_configs:
-      - targets: ["192.168.122.21:9835"]
-        labels:
-          component: gpu
-          node: p100
+  # ── Hydra inference targets (all down — separate card for revival) ─
+  # These jobs are kept but commented out until hydra services are
+  # redeployed. See M-1003 plan for context.
+  # - job_name: hydra-core-debug
+  #   static_configs:
+  #     - targets: ["localhost:9501"]
+  #       labels:
+  #         component: hydra-core
+  #
+  # - job_name: hydra-core-api
+  #   static_configs:
+  #     - targets: ["localhost:9000"]
+  #       labels:
+  #         component: hydra-core
+  #
+  # - job_name: hydra-llama-rtx
+  #   metrics_path: /metrics
+  #   static_configs:
+  #     - targets: ["localhost:8080"]
+  #       labels:
+  #         component: llama-server
+  #         node: rtx
+  #
+  # - job_name: hydra-llama-rtx3060
+  #   metrics_path: /metrics
+  #   static_configs:
+  #     - targets: ["localhost:8081"]
+  #       labels:
+  #         component: llama-server
+  #         node: rtx3060
+  #
+  # - job_name: hydra-llama-p100
+  #   metrics_path: /metrics
+  #   static_configs:
+  #     - targets: ["192.168.122.21:8086"]
+  #       labels:
+  #         component: llama-server
+  #         node: p100
+  #
+  # - job_name: hydra-gpu
+  #   metrics_path: /metrics
+  #   static_configs:
+  #     - targets: ["localhost:9835"]
+  #       labels:
+  #         component: gpu
+  #         node: rtx
+  #
+  # - job_name: hydra-gpu-p100
+  #   metrics_path: /metrics
+  #   static_configs:
+  #     - targets: ["192.168.122.21:9835"]
+  #       labels:
+  #         component: gpu
+  #         node: p100
