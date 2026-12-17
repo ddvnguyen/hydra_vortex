@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO.Hashing;
+using System.Net;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
@@ -10,8 +11,10 @@ namespace Hydra.Shared;
 
 public class RpcClient : IAsyncDisposable
 {
-    internal readonly string _host;
+    internal readonly string? _host;
     internal readonly int _port;
+    internal readonly UnixDomainSocketEndPoint? _udsEndpoint;
+    private Socket? _udsSocket;
     private readonly SemaphoreSlim _sync = new(1, 1);
     private readonly object _connectLock = new();
     private readonly TimeSpan _requestTimeout;
@@ -33,10 +36,66 @@ public class RpcClient : IAsyncDisposable
         _requestTimeout = requestTimeout ?? DefaultRequestTimeout;
     }
 
+    public RpcClient(UnixDomainSocketEndPoint endpoint, TimeSpan? requestTimeout = null)
+    {
+        _host = null;
+        _port = 0;
+        _udsEndpoint = endpoint;
+        _requestTimeout = requestTimeout ?? DefaultRequestTimeout;
+    }
+
+    public RpcClient(string socketPath, TimeSpan? requestTimeout = null)
+        : this(new UnixDomainSocketEndPoint(socketPath), requestTimeout)
+    {
+    }
+
+    public RpcClient(EndPoint endpoint, TimeSpan? requestTimeout = null)
+    {
+        if (endpoint is UnixDomainSocketEndPoint uds)
+        {
+            _host = null;
+            _port = 0;
+            _udsEndpoint = uds;
+        }
+        else if (endpoint is IPEndPoint ip)
+        {
+            _host = ip.Address.ToString();
+            _port = ip.Port;
+        }
+        else
+        {
+            throw new ArgumentException("Unsupported endpoint type", nameof(endpoint));
+        }
+        _requestTimeout = requestTimeout ?? DefaultRequestTimeout;
+    }
+
     public async Task ConnectAsync(CancellationToken ct)
     {
+        if (_udsEndpoint is not null)
+        {
+            var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            await socket.ConnectAsync(_udsEndpoint, ct);
+
+            lock (_connectLock)
+            {
+                if (_disposed)
+                {
+                    socket.Dispose();
+                    throw new ObjectDisposedException(GetType().FullName);
+                }
+
+                var oldStream = _stream;
+                var oldSocket = _udsSocket;
+                _udsSocket = socket;
+                _stream = new NetworkStream(socket, ownsSocket: true);
+                oldStream?.Dispose();
+                // oldSocket owned by oldStream; do not double-dispose.
+            }
+            return;
+        }
+
         var client = new TcpClient();
-        await client.ConnectAsync(_host, _port, ct);
+        await client.ConnectAsync(_host!, _port, ct);
 
         // #470: aggressive TCP keepalive bounds half-open socket detection to
         // ~15s when the connection is idle (head container redeploys replace the
@@ -462,6 +521,13 @@ public class RpcClient : IAsyncDisposable
 
     private async Task EnsureConnectedAsync(CancellationToken ct)
     {
+        if (_udsEndpoint is not null)
+        {
+            if (_udsSocket is { Connected: true } && _udsSocket.Available == 0 && _stream is not null)
+                return;
+            await ConnectAsync(ct);
+            return;
+        }
         // #470: Socket.Connected returns true for a half-open socket (peer replaced
         // without FIN/RST — e.g. head container redeploy through pasta forwarding),
         // so it is NOT a liveness signal. Additionally, a non-zero Available at
@@ -486,10 +552,15 @@ public class RpcClient : IAsyncDisposable
     {
         lock (_connectLock)
         {
+            var oldStream = _stream;
             var oldClient = _client;
-            _client = null;
+            var oldSocket = _udsSocket;
             _stream = null;
+            _client = null;
+            _udsSocket = null;
+            oldStream?.Dispose();
             oldClient?.Dispose();
+            // oldSocket owned by oldStream when UDS; disposing oldClient for TCP.
         }
     }
 
@@ -1266,6 +1337,7 @@ public class RpcClient : IAsyncDisposable
             await _stream.DisposeAsync();
 
         _client?.Dispose();
+        _udsSocket?.Dispose();
     }
 }
 
