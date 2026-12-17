@@ -133,7 +133,7 @@ return 0;
 static int ReadExact(Socket s, byte[] buf) {
     int total = 0;
     while (total < buf.Length) {
-        int n = s.Receive(buf);
+        int n = s.Receive(buf, total, buf.Length - total, SocketFlags.None);
         if (n <= 0) throw new EndOfStreamException();
         total += n;
     }

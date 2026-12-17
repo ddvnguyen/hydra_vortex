@@ -169,18 +169,20 @@ static void handle_sigint(int) { g_running = false; }
 // Decode loop for one request. Streams token events back over the client fd.
 // Caller MUST hold g_engine_mutex.
 // ---------------------------------------------------------------------------
-static bool run_request(int client_fd, uint64_t request_id, const std::string & prompt,
-                        uint32_t max_tokens) {
+static bool run_request(int client_fd, uint64_t request_id,
+                        const std::vector<llama_token> & tokens_in, uint32_t max_tokens) {
     const int32_t n_vocab = llama_vocab_n_tokens(g_vocab);
-    std::vector<llama_token> tokens(n_vocab + 16);
-    int32_t n_prompt = llama_tokenize(g_vocab, prompt.c_str(), (int32_t)prompt.size(),
-                                      tokens.data(), (int32_t)tokens.size(), true, false);
-    if (n_prompt <= 0) {
-        fprintf(stderr, "[shim] tokenize failed (%d)\n", n_prompt);
+    if (tokens_in.empty()) {
+        fprintf(stderr, "[shim] empty prompt tokens\n");
         return false;
     }
-    tokens.resize(size_t(n_prompt));
-    fprintf(stderr, "[shim] tokenized: n_prompt=%d\n", n_prompt);
+    std::vector<llama_token> tokens = tokens_in;
+    size_t n_prompt = tokens.size();
+    // A new request supersedes any stale abort state left by a previous request
+    // whose abort arrived after that decode loop had already exited.
+    g_abort_requested.store(false, std::memory_order_relaxed);
+    g_abort_request_id.store(0, std::memory_order_relaxed);
+    fprintf(stderr, "[shim] prompt tokens ready: n_prompt=%zu (decode_mode handled by caller)\n", n_prompt);
 
     // --- prefill: decode the whole prompt in one batch --------------------
     // llama_batch is deprecated but symbols confirmed in upstream .so; n_seq_id
@@ -221,10 +223,15 @@ static bool run_request(int client_fd, uint64_t request_id, const std::string & 
     std::vector<llama_token_data> cand{size_t(n_vocab)};
 
     while (produced < max_tokens && g_running) {
-        if (g_abort_requested.load(std::memory_order_acquire) &&
-            g_abort_request_id.load(std::memory_order_acquire) == request_id) {
+        bool abort_flag = g_abort_requested.load(std::memory_order_acquire);
+        uint64_t abort_rid = g_abort_request_id.load(std::memory_order_acquire);
+        if (abort_flag && abort_rid == request_id) {
             g_abort_requested.store(false, std::memory_order_relaxed);
             fprintf(stderr, "[shim] request %llu aborted\n", (unsigned long long)request_id);
+            // Write the end-of-stream marker so the client's frame loop terminates
+            // cleanly instead of blocking forever on a frame that never arrives.
+            uint8_t zero[4] = {0, 0, 0, 0};
+            write_all(client_fd, zero, sizeof(zero));
             return true;
         }
 
@@ -343,8 +350,51 @@ static void handle_client(int client_fd) {
             // bounded copy before strtoull to avoid overrunning the buffer.
             std::string key_str((const char *)key.data(), key_len);
             uint64_t request_id = strtoull(key_str.c_str(), nullptr, 10);
-            uint32_t max_tokens = get_u32(payload.data() + 16);
-            std::string prompt((const char *)trace.data(), trace_len);
+            uint8_t  decode_mode = payload[4];   // ExecRequestPayload.DecodeMode (offset 4)
+            uint32_t max_tokens  = get_u32(payload.data() + 16);
+
+            // Resolve the trace field into prompt token IDs. DecodeMode bit 0
+            // (kTokenIds) means the trace is little-endian int32 token IDs the
+            // Main already produced — prefill them directly, no re-tokenization
+            // (and therefore no tokenizer drift). Bit 0 clear means the trace is
+            // UTF-8 prompt text to tokenize here.
+            const int32_t n_vocab_exec = llama_vocab_n_tokens(g_vocab);
+            std::vector<llama_token> prompt_tokens;
+            bool exec_bad_request = false;
+            if ((decode_mode & 0x01) != 0) {
+                if (trace_len == 0 || (trace_len % 4) != 0) {
+                    fprintf(stderr, "[shim] kTokenIds trace_len=%u not a multiple of 4\n", trace_len);
+                    exec_bad_request = true;
+                } else {
+                    size_t n_ids = trace_len / 4;
+                    prompt_tokens.reserve(n_ids);
+                    for (size_t i = 0; i < n_ids; ++i) {
+                        int32_t tok = (int32_t)get_u32(trace.data() + i * 4); // little-endian
+                        if (tok < 0 || tok >= n_vocab_exec) {
+                            fprintf(stderr, "[shim] token id %d out of range [0,%d)\n", tok, n_vocab_exec);
+                            exec_bad_request = true;
+                            break;
+                        }
+                        prompt_tokens.push_back((llama_token)tok);
+                    }
+                }
+            } else {
+                std::string prompt((const char *)trace.data(), trace_len);
+                std::vector<llama_token> tmp(size_t(n_vocab_exec) + 16);
+                int32_t n_prompt = llama_tokenize(g_vocab, prompt.c_str(), (int32_t)prompt.size(),
+                                                  tmp.data(), (int32_t)tmp.size(), true, false);
+                if (n_prompt <= 0) {
+                    fprintf(stderr, "[shim] tokenize failed (%d)\n", n_prompt);
+                    exec_bad_request = true;
+                } else {
+                    prompt_tokens.assign(tmp.begin(), tmp.begin() + n_prompt);
+                }
+            }
+            if (exec_bad_request) {
+                uint8_t rh[12] = {5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // BadRequest
+                write_all(client_fd, rh, sizeof(rh));
+                continue;
+            }
 
             // Streaming response header: status Ok, metaLen 0, payloadLen 0.
             uint8_t rh[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -358,13 +408,15 @@ static void handle_client(int client_fd) {
             llama_memory_t mem = llama_get_memory(g_ctx);
             if (mem) llama_memory_clear(mem, true);
 
-            run_request(client_fd, request_id, prompt, max_tokens);
+            run_request(client_fd, request_id, prompt_tokens, max_tokens);
             continue;
         }
 
         if (op == 0x55) { // ABORT
             uint64_t request_id = 0;
             if (payload_len >= 9) request_id = get_u64(payload.data());
+            fprintf(stderr, "[shim] ABORT received: request_id=%llu payload_len=%llu abort_flag_set\n",
+                    (unsigned long long)request_id, (unsigned long long)payload_len);
             g_abort_request_id.store(request_id, std::memory_order_relaxed);
             g_abort_requested.store(true, std::memory_order_release);
             uint8_t rh[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};

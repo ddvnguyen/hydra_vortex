@@ -11,11 +11,24 @@ class Program
         var engineUdsPath = args.Length > 2 ? args[2] : "/tmp/llama-shim.sock";
         var headRpcUdsPath = args.Length > 3 ? args[3] : "/tmp/hydra-head.sock";
 
+        // Optional: --vram-gib <N> overrides the advertised total VRAM (GiB).
+        // Defaults to 12 GiB (RTX 3060). P100 is 16 GiB; pass --vram-gib 16.
+        long totalVramBytes = 12L * 1024 * 1024 * 1024;
+        for (int i = 4; i < args.Length; i++)
+        {
+            if (args[i] == "--vram-gib" && i + 1 < args.Length && double.TryParse(args[i + 1], out var gib))
+            {
+                totalVramBytes = (long)(gib * 1024 * 1024 * 1024);
+                i++;
+            }
+        }
+
         Console.WriteLine($"Connecting to Hydra.Core at: {coreHost}:{corePort}");
         Console.WriteLine($"Engine adapter UDS: {engineUdsPath}");
         Console.WriteLine($"Head RPC UDS: {headRpcUdsPath}");
+        Console.WriteLine($"Total VRAM advertised: {totalVramBytes / (1024 * 1024 * 1024)} GiB");
 
-        var worker = new HydraHeadWorker(coreHost, corePort, engineUdsPath, headRpcUdsPath);
+        var worker = new HydraHeadWorker(coreHost, corePort, engineUdsPath, headRpcUdsPath, totalVramBytes);
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 

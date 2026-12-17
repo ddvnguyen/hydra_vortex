@@ -22,14 +22,17 @@ public class HydraHeadWorker : IAsyncDisposable
     private readonly long _bootId;
     private readonly DateTime _startTime;
     private const int MaxConcurrentSlots = 4;
+    private readonly long _totalVramBytes;
     private int _activeSlots;
 
-    public HydraHeadWorker(string coreHost, int corePort, string engineUdsPath, string headRpcUdsPath)
+    public HydraHeadWorker(string coreHost, int corePort, string engineUdsPath, string headRpcUdsPath,
+        long totalVramBytes = 12L * 1024 * 1024 * 1024)
     {
         _coreHost = coreHost;
         _corePort = corePort;
         _engineUdsPath = engineUdsPath;
         _headRpcUdsPath = headRpcUdsPath;
+        _totalVramBytes = totalVramBytes;
         _bootId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         _startTime = DateTime.UtcNow;
     }
@@ -88,7 +91,7 @@ public class HydraHeadWorker : IAsyncDisposable
             AbiVersion: HydraV2Abi.AbiVersion,
             Flags: 0,
             GpuCount: 1,
-            TotalVramBytes: 12L * 1024 * 1024 * 1024,
+            TotalVramBytes: (ulong)_totalVramBytes,
             MaxConcurrent: MaxConcurrentSlots,
             BootId: (ulong)_bootId);
 
