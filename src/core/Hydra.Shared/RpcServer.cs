@@ -8,9 +8,12 @@ namespace Hydra.Shared;
 
 public abstract class RpcServer : IAsyncDisposable
 {
-	private readonly string _host;
+	private readonly string? _host;
 	private readonly int _port;
+	private readonly UnixDomainSocketEndPoint? _udsEndpoint;
+	private readonly string? _udsPath;
 	private TcpListener? _listener;
+	private Socket? _udsListener;
 	private readonly CancellationTokenSource _stopCts = new();
 	private readonly List<Task> _connections = [];
 	private readonly object _connectionsLock = new();
@@ -18,7 +21,7 @@ public abstract class RpcServer : IAsyncDisposable
 	private static readonly Serilog.ILogger _log = Serilog.Log.ForContext<RpcServer>();
 
 	public int Port { get; private set; }
-	public bool IsRunning => _listener is not null;
+	public bool IsRunning { get; private set; }
 
 	protected RpcServer(string host, int port)
 	{
@@ -26,22 +29,88 @@ public abstract class RpcServer : IAsyncDisposable
 		_port = port;
 	}
 
+	protected RpcServer(UnixDomainSocketEndPoint endpoint)
+	{
+		_host = null;
+		_port = 0;
+		_udsEndpoint = endpoint;
+		_udsPath = endpoint.ToString();
+	}
+
+	protected RpcServer(string socketPath)
+		: this(new UnixDomainSocketEndPoint(socketPath))
+	{
+	}
+
 	public async Task RunAsync(CancellationToken ct)
 	{
-		var ip = IPAddress.Parse(_host);
+		if (_udsEndpoint is not null)
+		{
+			try
+			{
+				if (File.Exists(_udsPath))
+					File.Delete(_udsPath);
+			}
+			catch
+			{
+			}
+
+			_udsListener = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+			_udsListener.Bind(_udsEndpoint);
+			_udsListener.Listen(128);
+			IsRunning = true;
+
+			using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopCts.Token);
+			var token = linkedCts.Token;
+
+			while (!token.IsCancellationRequested)
+			{
+				Socket? accepted = null;
+				try
+				{
+					accepted = await _udsListener.AcceptAsync(token);
+				}
+				catch (OperationCanceledException)
+				{
+					break;
+				}
+				catch (ObjectDisposedException)
+				{
+					break;
+				}
+				catch (SocketException)
+				{
+					break;
+				}
+
+				var tcpClient = new TcpClient();
+				tcpClient.Client = accepted;
+				var connTask = HandleConnectionAsync(tcpClient, token);
+				lock (_connectionsLock)
+				{
+					_connections.Add(connTask);
+				}
+				_ = connTask.ContinueWith(_ => CleanConnections(), TaskScheduler.Default);
+				OnConnectionAccepted();
+			}
+			return;
+		}
+
+		var ip = IPAddress.Parse(_host!);
 		_listener = new TcpListener(ip, _port);
 		_listener.Start();
 		Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
+		IsRunning = true;
 
-		using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopCts.Token);
-		var token = linkedCts.Token;
+		using var linkedCts2 = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopCts.Token);
+		var token2 = linkedCts2.Token;
 
-		while (!token.IsCancellationRequested)
+		while (!token2.IsCancellationRequested)
 		{
 			TcpClient tcpClient;
 			try
 			{
-				tcpClient = await _listener.AcceptTcpClientAsync(token);
+				tcpClient = await _listener.AcceptTcpClientAsync(token2);
 			}
 			catch (OperationCanceledException)
 			{
@@ -52,7 +121,7 @@ public abstract class RpcServer : IAsyncDisposable
 				break;
 			}
 
-			var connTask = HandleConnectionAsync(tcpClient, token);
+			var connTask = HandleConnectionAsync(tcpClient, token2);
 			lock (_connectionsLock)
 			{
 				_connections.Add(connTask);
@@ -244,6 +313,11 @@ public abstract class RpcServer : IAsyncDisposable
 
 		await _stopCts.CancelAsync();
 		_listener?.Stop();
+		_udsListener?.Dispose();
+		if (_udsEndpoint is not null)
+		{
+			try { if (File.Exists(_udsPath)) File.Delete(_udsPath); } catch { }
+		}
 
 		Task? waitTask;
 		lock (_connectionsLock)

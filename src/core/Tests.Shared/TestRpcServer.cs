@@ -22,6 +22,16 @@ internal sealed class TestRpcServer : RpcServer
     {
     }
 
+    public TestRpcServer(string socketPath)
+        : base(socketPath)
+    {
+    }
+
+    public TestRpcServer(System.Net.Sockets.UnixDomainSocketEndPoint endpoint)
+        : base(endpoint)
+    {
+    }
+
     protected override void OnConnectionAccepted()
         => Interlocked.Increment(ref _connectionCount);
 
