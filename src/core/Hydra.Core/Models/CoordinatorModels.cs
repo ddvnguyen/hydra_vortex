@@ -126,6 +126,12 @@ public sealed record CoordinatorConfig
 	public bool WarmSlotVerificationEnabled { get; init; } = EnvBool("HYDRA_COORD_WARM_SLOT_VERIFY", true);
 	public bool EnableChunks { get; init; } = EnvBool("HYDRA_COORD_ENABLE_CHUNKS", false);
 	public bool UseLlamaEngine { get; init; } = EnvBool("HYDRA_LLAMA_ENGINE", false);
+	/// <summary>
+	/// Hydra V2 POC feature flag. When true, AddCoordinator registers the parallel
+	/// V2SchedulerService instead of the V1 WorkerSchedulerService; V1 dependencies
+	/// and behavior are untouched when false.
+	/// </summary>
+	public bool V2Enabled { get; init; } = EnvBool("HYDRA_V2_ENABLED", false);
 	// ── Two-engine "work together" (default OFF; only meaningful in engine mode) ──
 	// PIPELINE = prima.cpp-style layer-window split; COMBINED = ggml expert-split.
 	public bool PipelineEnabled { get; init; } = EnvBool("HYDRA_COORD_PIPELINE_ENABLED", false);
