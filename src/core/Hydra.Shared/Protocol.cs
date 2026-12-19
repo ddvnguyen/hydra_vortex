@@ -56,6 +56,24 @@ public enum OpCode : byte
     // The worker loads the assigned tensors from its OWN local model (no weight transfer);
     // only boundary activations cross the link afterwards.
     EnginePipelineAttach = 0x46,
+
+    // ── V2 scheduler protocol (HYDRA_V2_ENABLED) ──────────────────────────────
+    // Thin C# Hydra.Head ↔ Hydra.Core V2 control plane. Framing is UNCHANGED from
+    // V1: same Magic 0x4859 request/response headers; only the opcode space and
+    // the payload structs are new (see engines/common/hydra_ipc.h for the
+    // cross-language packed layouts). Head ⇄ engine transport may be UDS
+    // (UnixDomainSocketEndPoint) instead of TCP — same framing either way.
+    //
+    // 0x50–0x56 are defined; the remainder of the 0x50–0x5F range is RESERVED
+    // for future V2 opcodes. Never renumber existing values.
+    HeadRegister   = 0x50,  // head → coordinator: node registration (HeadRegisterPayload)
+    HeadHeartbeat  = 0x51,  // head → coordinator: liveness + slot pressure (HeadHeartbeatPayload)
+    PrefixDelta    = 0x52,  // head → coordinator: prefix-tree change notification (PrefixDeltaPayload)
+    ExecRequest    = 0x53,  // head → engine adapter: execution request (ExecRequestPayload)
+    TokenEvent     = 0x54,  // engine adapter → head: decode progress (TokenEventPayload)
+    Abort          = 0x55,  // either direction: cancel an in-flight request (AbortPayload)
+    SlotEvict      = 0x56,  // head → coordinator/engine: evict a cache slot (SlotEvictPayload)
+    // 0x57–0x5F: reserved for future V2 opcodes.
 }
 
 public enum StatusCode : byte

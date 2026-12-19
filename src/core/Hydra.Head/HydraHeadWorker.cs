@@ -1,0 +1,202 @@
+using System.Text;
+using Hydra.Shared;
+using Hydra.Shared.V2;
+
+namespace Hydra.Head;
+
+/// <summary>
+/// Main Hydra.Head worker process. Registers with Hydra.Core, maintains
+/// heartbeats, hosts an RpcServer for Main -> Head V2 control calls, and
+/// dispatches execution requests to the engine adapter over UDS.
+/// </summary>
+public class HydraHeadWorker : IAsyncDisposable
+{
+    private readonly string _coreHost;
+    private readonly int _corePort;
+    private readonly string _engineUdsPath;
+    private readonly string _headRpcUdsPath;
+    private RpcClient? _coreClient;
+    private IEngineAdapter? _engineAdapter;
+    private RpcServer? _rpcServer;
+    private readonly CancellationTokenSource _stopCts = new();
+    private readonly long _bootId;
+    private readonly DateTime _startTime;
+    private const int MaxConcurrentSlots = 4;
+    private readonly long _totalVramBytes;
+    private int _activeSlots;
+
+    public HydraHeadWorker(string coreHost, int corePort, string engineUdsPath, string headRpcUdsPath,
+        long totalVramBytes = 12L * 1024 * 1024 * 1024)
+    {
+        _coreHost = coreHost;
+        _corePort = corePort;
+        _engineUdsPath = engineUdsPath;
+        _headRpcUdsPath = headRpcUdsPath;
+        _totalVramBytes = totalVramBytes;
+        _bootId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+        _startTime = DateTime.UtcNow;
+    }
+
+    public async Task RunAsync(CancellationToken ct)
+    {
+        using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _stopCts.Token);
+        var token = linkedCts.Token;
+
+        Console.WriteLine($"[Head] Boot ID: {_bootId}");
+
+        await ConnectToCoreAsync(token);
+        await RegisterWithCoreAsync(token);
+        await InitializeEngineAdapterAsync(token);
+
+        var heartbeatTask = HeartbeatLoopAsync(token);
+        var rpcTask = RunRpcServerAsync(token);
+
+        try
+        {
+            await Task.WhenAll(heartbeatTask, rpcTask);
+        }
+        catch (OperationCanceledException)
+        {
+            Console.WriteLine("[Head] Shutdown signal received");
+        }
+    }
+
+    private async Task ConnectToCoreAsync(CancellationToken ct)
+    {
+        Console.WriteLine($"[Head] Connecting to Hydra.Core at {_coreHost}:{_corePort}");
+        _coreClient = new RpcClient(_coreHost, _corePort);
+
+        for (int attempt = 0; attempt < 5; attempt++)
+        {
+            try
+            {
+                await _coreClient.ConnectAsync(ct);
+                Console.WriteLine("[Head] Connected to Hydra.Core");
+                return;
+            }
+            catch (Exception ex) when (attempt < 4)
+            {
+                Console.WriteLine($"[Head] Connection attempt {attempt + 1} failed: {ex.Message}");
+                await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)), ct);
+            }
+        }
+
+        throw new InvalidOperationException("Failed to connect to Hydra.Core after 5 attempts");
+    }
+
+    private async Task RegisterWithCoreAsync(CancellationToken ct)
+    {
+        Console.WriteLine("[Head] Sending HEAD_REGISTER to Hydra.Core");
+        var registerPayload = new HeadRegisterPayload(
+            AbiVersion: HydraV2Abi.AbiVersion,
+            Flags: 0,
+            GpuCount: 1,
+            TotalVramBytes: (ulong)_totalVramBytes,
+            MaxConcurrent: MaxConcurrentSlots,
+            BootId: (ulong)_bootId);
+
+        var payloadBytes = new byte[HydraV2Abi.HeadRegisterSize];
+        HydraV2Codec.WriteHeadRegister(payloadBytes, registerPayload);
+
+        var response = await _coreClient!.RequestAsync(
+            OpCode.HeadRegister, Environment.MachineName, payloadBytes, traceId: "", ct);
+
+        if ((StatusCode)response.Status != StatusCode.Ok)
+            throw new InvalidOperationException($"Registration failed: {response.Status}");
+
+        Console.WriteLine("[Head] Successfully registered with Hydra.Core");
+    }
+
+    private async Task InitializeEngineAdapterAsync(CancellationToken ct)
+    {
+        Console.WriteLine($"[Head] Initializing engine adapter for {_engineUdsPath}");
+        _engineAdapter = new LlamaShimAdapter(_engineUdsPath);
+        await _engineAdapter.StartAsync(ct);
+        Console.WriteLine("[Head] Engine adapter initialized");
+    }
+
+    private async Task HeartbeatLoopAsync(CancellationToken ct)
+    {
+        Console.WriteLine("[Head] Starting heartbeat loop");
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                var uptime = DateTime.UtcNow - _startTime;
+                var payload = new HeadHeartbeatPayload(
+                    AbiVersion: HydraV2Abi.AbiVersion,
+                    ActiveSlots: (ushort)_activeSlots,
+                    FreeSlots: (ushort)(MaxConcurrentSlots - _activeSlots),
+                    UptimeMs: (ulong)uptime.TotalMilliseconds,
+                    LastEvictTsMs: 0,
+                    QueueDepth: 0);
+                var payloadBytes = new byte[HydraV2Abi.HeadHeartbeatSize];
+                HydraV2Codec.WriteHeadHeartbeat(payloadBytes, payload);
+                await _coreClient!.RequestAsync(OpCode.HeadHeartbeat, Environment.MachineName,
+                    payloadBytes, traceId: "", ct);
+            }
+            catch (OperationCanceledException) { break; }
+            catch (Exception ex) { Console.WriteLine($"[Head] Heartbeat failed: {ex.Message}"); }
+        }
+        Console.WriteLine("[Head] Heartbeat loop stopped");
+    }
+
+    private async Task RunRpcServerAsync(CancellationToken ct)
+    {
+        Console.WriteLine($"[Head] Hosting V2 RPC endpoint at {_headRpcUdsPath}");
+        _rpcServer = new HeadRpcServer(this, _headRpcUdsPath);
+        await _rpcServer.RunAsync(ct);
+    }
+
+    /// <summary>Bridge a Main V2 EXEC_REQUEST to llama-shim and collect the decoded text.</summary>
+    internal async Task<string> ExecuteViaAdapterAsync(
+        ulong requestId, ExecRequestPayload exec, ReadOnlyMemory<byte> trace, CancellationToken ct)
+    {
+        var adapter = _engineAdapter ?? throw new InvalidOperationException("Engine adapter not initialized");
+        if (!adapter.IsHealthy) throw new InvalidOperationException("Engine adapter is not healthy");
+
+        if ((exec.DecodeMode & 0x01) != 0 && adapter is not ITokenTraceAdapter)
+            throw new InvalidOperationException("Adapter cannot accept binary prompt token IDs");
+
+        Interlocked.Increment(ref _activeSlots);
+        try
+        {
+            var text = new StringBuilder();
+            if (adapter is ITokenTraceAdapter traceAdapter)
+            {
+                await foreach (var token in traceAdapter.ExecuteWithTraceAsync(exec, trace, ct))
+                    text.Append(token.Text);
+            }
+            else
+            {
+                var prompt = Encoding.UTF8.GetString(trace.Span);
+                // Text-free adapters (e.g. stdio pipe) surface tokens through their
+                // own protocol; only the trace-capable shim streams text pieces here.
+                await foreach (var _ in adapter.ExecuteAsync(exec, prompt, ct)) { }
+            }
+            Console.WriteLine($"[Head] request {requestId} completed: {text.Length} chars");
+            return text.ToString();
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _activeSlots);
+        }
+    }
+
+    internal Task AbortViaAdapterAsync(ulong requestId, byte reason, CancellationToken ct)
+    {
+        var adapter = _engineAdapter ?? throw new InvalidOperationException("Engine adapter not initialized");
+        return adapter.AbortAsync(requestId, reason, ct);
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _stopCts.Cancel();
+        if (_rpcServer is not null) await _rpcServer.DisposeAsync();
+        if (_engineAdapter is not null) await _engineAdapter.DisposeAsync();
+        if (_coreClient is not null) await _coreClient.DisposeAsync();
+        _stopCts.Dispose();
+        Console.WriteLine("[Head] Disposed");
+    }
+}
