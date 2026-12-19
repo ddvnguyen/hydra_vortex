@@ -3,7 +3,9 @@ using System.IO.Pipelines;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Hydra.Core.V2;
 using Hydra.Shared;
+using Hydra.Shared.V2;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -19,15 +21,17 @@ public sealed class StoreServer : RpcServer
 	private readonly StorageEngine _engine;
 	private readonly ChunkStore _chunkStore;
 	private readonly StoreMetadata? _metadata;
+	private readonly V2HeadRegistry? _headRegistry;
 	private static readonly Serilog.ILogger _log = Serilog.Log.ForContext<StoreServer>();
 
-	public StoreServer(StoreConfig cfg, StorageEngine engine, ChunkStore chunkStore, StoreMetadata? metadata = null)
+	public StoreServer(StoreConfig cfg, StorageEngine engine, ChunkStore chunkStore, StoreMetadata? metadata = null, V2HeadRegistry? headRegistry = null)
 		 : base(cfg.Host, cfg.Port)
 	{
 		_cfg = cfg;
 		_engine = engine;
 		_chunkStore = chunkStore;
 		_metadata = metadata;
+		_headRegistry = headRegistry;
 	}
 
 	private StoreMetadata Metadata => _metadata ?? throw new InvalidOperationException(
@@ -76,6 +80,12 @@ public sealed class StoreServer : RpcServer
 				break;
 			case OpCode.PutMeta:
 				await HandlePutMetaAsync(key, payloadLen, reader, writer, ct);
+				break;
+			case OpCode.HeadRegister:
+				await HandleHeadRegisterAsync(key, payloadLen, reader, writer, client, ct);
+				break;
+			case OpCode.HeadHeartbeat:
+				await HandleHeadHeartbeatAsync(key, payloadLen, reader, writer, ct);
 				break;
 			default:
 				await WriteErrorAsync(writer, $"Unknown opcode: {op}", ct);
@@ -620,6 +630,142 @@ public sealed class StoreServer : RpcServer
 		if (removed > 0)
 			StoreMetrics.ChunksRemoved.Inc(removed);
 		return removed;
+	}
+
+	// ── V2 head lifecycle dispatch (HYDR-13) ────────────────────────────────
+	// HEAD_REGISTER (0x50) / HEAD_HEARTBEAT (0x51) previously fell through to
+	// the default case ("Unknown opcode"), so heads never reached the
+	// V2HeadRegistry and the V2 scheduler saw an empty registry. Both
+	// handlers consume exactly payloadLen bytes and always write exactly one
+	// response frame, so a malformed frame can never desync the connection.
+
+	private async Task HandleHeadRegisterAsync(
+		string key, long payloadLen, PipeReader reader, PipeWriter writer, TcpClient client, CancellationToken ct)
+	{
+		using var _ = StoreMetrics.OpDuration.WithLabels("head_register").NewTimer();
+		try
+		{
+			var payload = await ReadPayloadAsync(reader, payloadLen, ct);
+
+			if (string.IsNullOrWhiteSpace(key))
+			{
+				await WriteErrorAsync(writer, "head_register: head id (key) is required", ct, StatusCode.BadRequest);
+				return;
+			}
+
+			HeadRegisterPayload reg;
+			try
+			{
+				reg = HydraV2Codec.ReadHeadRegister(payload);
+			}
+			catch (Exception ex)
+			{
+				await WriteErrorAsync(writer, $"head_register: invalid payload: {ex.Message}", ct, StatusCode.BadRequest);
+				return;
+			}
+
+			if (reg.AbiVersion != HydraV2Abi.AbiVersion)
+			{
+				await WriteErrorAsync(writer,
+					$"head_register: unsupported ABI version {reg.AbiVersion} (Core speaks {HydraV2Abi.AbiVersion})",
+					ct, StatusCode.BadRequest);
+				return;
+			}
+
+			if (_headRegistry is null)
+			{
+				// V1-style deployment (no registry wired): acknowledge the frame so
+				// the head stays alive, but there is nowhere to record the head.
+				_log.Warning("head_register: V2 head registry not configured; ignoring registration from {HeadId}", key);
+				await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, 0, 0, ct);
+				StoreMetrics.OpsTotal.WithLabels("head_register").Inc();
+				return;
+			}
+
+			var host = (client.Client.RemoteEndPoint as System.Net.IPEndPoint)?.Address.ToString();
+			var info = new V2HeadInfo(
+				Id: key,
+				// The 32-byte register payload carries no engine identity; this
+				// Core's only head implementation is the llama.cpp shim head.
+				Engine: "llama",
+				EngineVersion: "0.0.0",
+				FreeSlots: (int)Math.Min(reg.MaxConcurrent, (ulong)int.MaxValue),
+				Healthy: true,
+				Host: host);
+
+			_headRegistry.Register(info);
+
+			_log.Information(
+				"head_registered Id={HeadId} Host={Host} GpuCount={GpuCount} TotalVramBytes={TotalVramBytes} MaxConcurrent={MaxConcurrent} BootId={BootId}",
+				key, host, reg.GpuCount, reg.TotalVramBytes, reg.MaxConcurrent, reg.BootId);
+
+			// Wire contract (specs/rpc-protocol.md): response meta carries the slot budget.
+			var meta = JsonSerializer.Serialize(new { slot_budget = (long)reg.MaxConcurrent, abi_version = (int)reg.AbiVersion });
+			var metaBytes = Encoding.UTF8.GetBytes(meta);
+			await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, (uint)metaBytes.Length, 0, ct);
+			await WriteMetaAsync(writer, meta, ct);
+
+			StoreMetrics.OpsTotal.WithLabels("head_register").Inc();
+		}
+		catch (Exception ex)
+		{
+			await WriteErrorAsync(writer, $"head_register failed: {ex.Message}", ct);
+		}
+	}
+
+	private async Task HandleHeadHeartbeatAsync(
+		string key, long payloadLen, PipeReader reader, PipeWriter writer, CancellationToken ct)
+	{
+		using var _ = StoreMetrics.OpDuration.WithLabels("head_heartbeat").NewTimer();
+		try
+		{
+			var payload = await ReadPayloadAsync(reader, payloadLen, ct);
+
+			if (string.IsNullOrWhiteSpace(key))
+			{
+				await WriteErrorAsync(writer, "head_heartbeat: head id (key) is required", ct, StatusCode.BadRequest);
+				return;
+			}
+
+			HeadHeartbeatPayload hb;
+			try
+			{
+				hb = HydraV2Codec.ReadHeadHeartbeat(payload);
+			}
+			catch (Exception ex)
+			{
+				await WriteErrorAsync(writer, $"head_heartbeat: invalid payload: {ex.Message}", ct, StatusCode.BadRequest);
+				return;
+			}
+
+			if (hb.AbiVersion != HydraV2Abi.AbiVersion)
+			{
+				await WriteErrorAsync(writer,
+					$"head_heartbeat: unsupported ABI version {hb.AbiVersion} (Core speaks {HydraV2Abi.AbiVersion})",
+					ct, StatusCode.BadRequest);
+				return;
+			}
+
+			if (_headRegistry is null)
+			{
+				// V1-style deployment (no registry wired): status-only Ok.
+				await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, 0, 0, ct);
+				StoreMetrics.OpsTotal.WithLabels("head_heartbeat").Inc();
+				return;
+			}
+
+			// Heartbeat() is a no-op for an unknown id: a head whose register
+			// frame was lost simply stays invisible until it re-registers.
+			_headRegistry.Heartbeat(key, (int)Math.Min(hb.FreeSlots, (ulong)int.MaxValue), healthy: true);
+
+			await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, 0, 0, ct);
+
+			StoreMetrics.OpsTotal.WithLabels("head_heartbeat").Inc();
+		}
+		catch (Exception ex)
+		{
+			await WriteErrorAsync(writer, $"head_heartbeat failed: {ex.Message}", ct);
+		}
 	}
 
 	private static async Task WriteErrorAsync(PipeWriter writer, string message, CancellationToken ct, StatusCode status = StatusCode.Error)

@@ -72,6 +72,15 @@ via OCI registry (ghcr.io) with 2-layer YAML config.
 | `MultiEngineRouter` | ⚠️ Obsolete (kept for backward compat) | `src/core/Hydra.Core/Services/MultiEngineRouter.cs` |
 | `Router.PickBest*` | ⚠️ Obsolete (replaced by AutoRouter) | `src/core/Hydra.Core/Services/Router.cs` |
 
+### Hydra V2 POC (HYDR-3; feature branch, not merged)
+| Component | Status | Location |
+|-----------|--------|----------|
+| V2 wire spec + UDS transport (POC1-1) | ✅ Implemented | `engines/common/hydra_ipc.h`, `src/core/Hydra.Shared/V2/` |
+| Strict CompatTuple + metadata-only PrefixDirectory (POC1-4) | ✅ Implemented, hermetic-tested | `src/core/Hydra.Core/V2/` |
+| vocab_only GGUF tokenizer + 128-token chained SHA-256 | ✅ Implemented, P/Invoke libllama | `VocabLlamaTokenizer.cs`, `BlockHashChain.cs` |
+| Longest-prefix Head affinity + suffix-recompute fallback | ✅ Implemented | `AffinityRouter.cs` |
+| Hydra.Head + engine adapters (POC1-2 / POC1-3) | ⏳ sibling work in progress | HYDR-6 / HYDR-8 |
+
 ### Engine Config Push
 | Component | Status | Location |
 |-----------|--------|----------|
@@ -91,6 +100,18 @@ via OCI registry (ghcr.io) with 2-layer YAML config.
 | Hermetic stdio protocol + token-ID parity tests | ✅ Implemented | `src/core/Tests.Shared/StrataPipeProtocolTests.cs`, `TokenIdEqualityTests.cs` |
 
 Verified 2026-12-17: `dotnet build src/Hydra.sln -c Release` 0 errors; `Tests.Shared` 76/76 and `Tests.Core` 586/586 pass. Token-ID parity passes against real `/mnt/SSD/llama-cpp-qwen4/bin/libllama.so` (vocab-only `Qwen3.5-4B-UD-Q5_K_XL.gguf`).
+
+### Head Registration Ops (HYDR-13; branch `agent/engineer/hydr13-head-registration`, PR pending — not merged)
+| Component | Status | Location |
+|-----------|--------|----------|
+| `0x50 HEAD_REGISTER` dispatch → `V2HeadRegistry.Register` (slot budget + meta JSON) | ✅ Implemented | `src/core/Hydra.Core/Services/StoreServer.cs` |
+| `0x51 HEAD_HEARTBEAT` dispatch → `V2HeadRegistry.Heartbeat` (liveness refresh, unknown-id no-op) | ✅ Implemented | `src/core/Hydra.Core/Services/StoreServer.cs` |
+| V2 registry wiring (DI + startup) | ✅ Implemented | `src/core/Hydra.Core/Extensions/CoordinatorServiceExtensions.cs`, `src/core/Hydra.Core/Program.cs` |
+| Head-side registration retry/backoff — non-fatal, 5 attempts, 2^n backoff, 15 s timeout | ✅ Implemented | `src/core/Hydra.Head/HydraHeadWorker.cs` |
+| Integration tests (real TCP `StoreServer` + `RpcClient`; happy path, BadRequest branches, no-registry, frame-sync) | ✅ 8/8 pass | `src/core/Tests.Core/V2/HeadRegistrationTests.cs` |
+| Wire spec: payload tables, error cases, metrics labels | ✅ Documented | `specs/rpc-protocol.md` § "Head Registration Operations (V2)" |
+
+Verified 2026-12-20: `dotnet build src/Hydra.sln -v q` 0 errors; `Tests.Core` 620/620 and `Tests.Shared` 76/76 pass. The branch also carries the HYDR-7 V2 merge (`5af6928f5` — V2 registry, scheduler, affinity router, prefix directory), which has never reached `main`; per the HYDR-13 base-branch note, the single PR lands HYDR-7 together with this dispatch fix.
 
 ### Model Config (models.json)
 | Model Alias | Mode | GPUs | Status |
@@ -358,7 +379,7 @@ request. See `specs/rpc-protocol.md` for the v3 `0x43` contract.
 | PREFILL appends last-position logits | ✅ decode samples without a re-prefill pass |
 | Restored logits are per-slot | ⚠️ `llama_get_logits()` is context-wide; a concurrent slot clobbers it |
 | Only P/D cross-node has restored logits | COMBINED / warm / cold have none → 1-token trick still required |
-| Core cannot compute a token delta | No tokenizer — engine runs `get_common_prefix` |
+| Core cannot compute a token delta (V1) | No tokenizer — engine runs `get_common_prefix`; V2 POC adds exact `vocab_only` libllama tokenizer behind `HYDRA_V2_ENABLED` |
 | AutoRouter routing           | ✅ 4-step algorithm |
 | EngineConfig via 0x40        | ✅ Config push works |
 | COMBINED mode (MoE)          | ✅ Expert-split verified |
@@ -374,6 +395,8 @@ request. See `specs/rpc-protocol.md` for the v3 `0x43` contract.
 | KV restore latency           | ✅ Working up to 7.5 s for large blobs; cold prefills bounded (~4 total in suite) |
 | P100 cold-expert mmap tax    | ✅ Fixed (`no-mmap`, epic #470) — first decode prefill after cold start was 15.0 s / 29.6 s total (majflt 12952→20398, RSS +4.15 GB, Mapped 7.73 GB) vs 4.1 / 6.2 s warm; eager expert load at engine start removes the one-shot fault storm |
 | Store LRU sweep              | ✅ L1 sweep heartbeat every 45 s (`chunk_cache_lru_sweep`) |
+| V2 Main tokenization         | ✅ `vocab_only` GGUF vocab + embedded chat template, no C# BPE/Jinja (POC1-4) |
+| V2 KV through Main           | ✅ 0 MB — directory stores only `(compat, block_hash) → [head, slot, ts]` metadata |
 | Merged-decode result path    | ⚠️ Drops `reasoning_content` (engine bug, #616) — interim coordinator HTTP-proxy fallback; engine fix pending |
 | RTX 3060 role                | ✅ Peer-only by design (mainline #481, slots=0) — COMBINED peer, not SOLO |
 | RTX 3060 hardware stability  | ⚠️ Cold-boot-only fault (#701): Xid 13/31/43/109 fired once, in the first CUDA workload dispatched after a reboot; every subsequent test (incl. 180s/97k-iter soak and 2× 60s full-180W soaks) passed clean. Isolated to this card's PCI path (5060 Ti clean on identical driver/tests). Likely cold-start power-rail/link settling on the NVMe-adapter riser, not a persistent defect — unconfirmed without physical slot-swap isolation. `scripts/gpu-smoke-test.sh` added to catch this class of fault going forward |

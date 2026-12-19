@@ -2,6 +2,7 @@ using Hydra.Core;
 using Hydra.Core.Extensions;
 using Hydra.Core.Models;
 using Hydra.Core.Services;
+using Hydra.Core.V2;
 using Hydra.Shared;
 using Serilog;
 using Prometheus;
@@ -121,7 +122,11 @@ else
     Serilog.Log.Information("tmpfs already populated, skipping startup recovery");
 }
 
-await using var server = new StoreServer(cfg, engine, chunkStore, metadata);
+// HYDR-13: one registry instance shared by the RPC dispatch path (StoreServer
+// handles HEAD_REGISTER/HEAD_HEARTBEAT into it) and the V2 scheduler (same
+// instance injected through AddCoordinator below).
+var headRegistry = new V2HeadRegistry();
+await using var server = new StoreServer(cfg, engine, chunkStore, metadata, headRegistry);
 Console.Error.WriteLine($"[BOOT] StoreServer created, starting RPC on {cfg.Port}");
 Console.Error.Flush();
 var serverTask = server.RunAsync(ct);
@@ -184,7 +189,7 @@ if (coordEnabled)
             builder.Logging.AddSerilog(Log.Logger);
 
             // DI: register all coordinator services
-            builder.Services.AddCoordinator(coordCfg);
+            builder.Services.AddCoordinator(coordCfg, headRegistry);
 
             // Also register store components for shared debug endpoints
             builder.Services.AddSingleton(server);
