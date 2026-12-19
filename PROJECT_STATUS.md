@@ -101,6 +101,18 @@ via OCI registry (ghcr.io) with 2-layer YAML config.
 
 Verified 2026-12-17: `dotnet build src/Hydra.sln -c Release` 0 errors; `Tests.Shared` 76/76 and `Tests.Core` 586/586 pass. Token-ID parity passes against real `/mnt/SSD/llama-cpp-qwen4/bin/libllama.so` (vocab-only `Qwen3.5-4B-UD-Q5_K_XL.gguf`).
 
+### Head Registration Ops (HYDR-13; branch `agent/engineer/hydr13-head-registration`, PR pending — not merged)
+| Component | Status | Location |
+|-----------|--------|----------|
+| `0x50 HEAD_REGISTER` dispatch → `V2HeadRegistry.Register` (slot budget + meta JSON) | ✅ Implemented | `src/core/Hydra.Core/Services/StoreServer.cs` |
+| `0x51 HEAD_HEARTBEAT` dispatch → `V2HeadRegistry.Heartbeat` (liveness refresh, unknown-id no-op) | ✅ Implemented | `src/core/Hydra.Core/Services/StoreServer.cs` |
+| V2 registry wiring (DI + startup) | ✅ Implemented | `src/core/Hydra.Core/Extensions/CoordinatorServiceExtensions.cs`, `src/core/Hydra.Core/Program.cs` |
+| Head-side registration retry/backoff — non-fatal, 5 attempts, 2^n backoff, 15 s timeout | ✅ Implemented | `src/core/Hydra.Head/HydraHeadWorker.cs` |
+| Integration tests (real TCP `StoreServer` + `RpcClient`; happy path, BadRequest branches, no-registry, frame-sync) | ✅ 8/8 pass | `src/core/Tests.Core/V2/HeadRegistrationTests.cs` |
+| Wire spec: payload tables, error cases, metrics labels | ✅ Documented | `specs/rpc-protocol.md` § "Head Registration Operations (V2)" |
+
+Verified 2026-12-20: `dotnet build src/Hydra.sln -v q` 0 errors; `Tests.Core` 620/620 and `Tests.Shared` 76/76 pass. The branch also carries the HYDR-7 V2 merge (`5af6928f5` — V2 registry, scheduler, affinity router, prefix directory), which has never reached `main`; per the HYDR-13 base-branch note, the single PR lands HYDR-7 together with this dispatch fix.
+
 ### Model Config (models.json)
 | Model Alias | Mode | GPUs | Status |
 |-------------|------|------|--------|

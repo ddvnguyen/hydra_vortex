@@ -86,6 +86,76 @@ meta_len      payload_len  payload — raw bytes (streamed)
                     Response: meta={} payload={"n_past":<N>,"chunks":[{"index":<N>,"hash":"<hex>","size":<N>},...]}
 ```
 
+### Head Registration Operations (V2)
+```
+0x50  HEAD_REGISTER   A Hydra.Head announces itself to Hydra.Core.
+                      Request:  key=<node id>, payload=HeadRegisterPayload (32 bytes)
+                      Response: meta={"slot_budget":<N>,"abi_version":<v>}
+0x51  HEAD_HEARTBEAT  Periodic liveness + slot-pressure report from a registered head.
+                      Request:  key=<node id>, payload=HeadHeartbeatPayload (34 bytes)
+                      Response: status only (Ok, no meta/payload)
+```
+
+Both opcodes are dispatched by the Hydra.Core Store server (HYDR-13; before that they
+fell through to "Unknown opcode" and heads never reached the registry). They feed the
+V2 head registry (`V2HeadRegistry`) that backs the V2 scheduler: a head announces
+itself with `HEAD_REGISTER` at startup, then sends `HEAD_HEARTBEAT` periodically.
+`HydraHeadWorker.RegisterWithCoreAsync` retries registration up to 5 times with
+exponential backoff (2^attempt seconds, 15 s request timeout per attempt) and degrades
+to a warning if all attempts fail — the head keeps running, but V2 scheduling will not
+see it until it re-registers.
+
+Payloads are the packed little-endian structs from
+`src/core/Hydra.Shared/V2/HydraV2Wire.cs` (mirrored by `engines/common/hydra_ipc.h`;
+size/offset conformance is asserted in `Tests.Shared/EngineAbiTests.cs`).
+`TraceLen` is 0 for both requests.
+
+#### 0x50 HEAD_REGISTER — request payload (32 bytes, packed)
+| Offset | Type | Field | Meaning |
+|-------:|------|-------|---------|
+| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 1) |
+| 2 | u8 | Flags | Reserved capability flags |
+| 3 | u32 | GpuCount | GPUs managed by this head |
+| 8 | u64 | TotalVramBytes | Aggregate VRAM across the head's GPUs |
+| 16 | u64 | MaxConcurrent | Max concurrent slots — echoed back as `slot_budget` |
+| 24 | u64 | BootId | Head boot epoch; distinguishes restarts of the same node id |
+
+On success the head is recorded as `V2HeadInfo` (engine `llama`, `FreeSlots =
+MaxConcurrent`, `Healthy = true`, `Host` = TCP peer address) and the response meta is
+`{"slot_budget": <MaxConcurrent>, "abi_version": <AbiVersion>}`.
+
+Error cases — each writes exactly one `BadRequest` frame:
+- `key` empty or whitespace → head id required
+- payload shorter than 32 bytes or malformed → invalid payload
+- `AbiVersion` != Core's version → unsupported ABI version
+
+**No-registry deployment (V1-style):** when Hydra.Core runs without a `V2HeadRegistry`,
+the frame is acknowledged with a status-only `Ok` (warning logged) so the head stays
+alive, but nothing is recorded.
+
+#### 0x51 HEAD_HEARTBEAT — request payload (34 bytes, packed)
+| Offset | Type | Field | Meaning |
+|-------:|------|-------|---------|
+| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 1) |
+| 2 | u32 | ActiveSlots | Slots currently occupied |
+| 6 | u32 | FreeSlots | Slots currently free — updates the head's registry `FreeSlots` |
+| 10 | u64 | UptimeMs | Head uptime (ms) |
+| 18 | u64 | LastEvictTsMs | Epoch ms of the last slot eviction |
+| 26 | u64 | QueueDepth | Current request queue depth |
+
+Success response is status-only (`Ok`). `V2HeadRegistry.Heartbeat` is a no-op for an
+unknown id: a head whose `HEAD_REGISTER` frame was lost stays invisible until it
+re-registers. Error cases mirror `HEAD_REGISTER` (empty key, malformed/short payload,
+ABI mismatch — all `BadRequest`); with no registry wired, the response is a
+status-only `Ok`.
+
+**Connection safety:** both handlers consume exactly `payloadLen` bytes and always
+write exactly one response frame, so a malformed or rejected frame can never desync
+the TCP connection — subsequent requests on the same socket continue to work.
+
+**Metrics:** both ops are recorded under `StoreMetrics` labels `head_register` /
+`head_heartbeat` (`OpsTotal`, `OpDuration`).
+
 ### Agent Operations (retired — Agent merged into Hydra.Core as of PR #203)
 These opcodes were used for Coordinator↔Agent RPC. Since the Agent was merged into
 Hydra.Core as a single C# binary, these opcodes are no longer used on the wire.
