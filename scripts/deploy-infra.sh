@@ -16,7 +16,7 @@ GREEN='\033[0;32m'; RED='\033[31m'; YELLOW='\033[1;33m'; BOLD='\033[1m'; NC='\03
 ok()   { echo -e "  ${GREEN}✓${NC} $*"; }
 step() { echo -e "\n${BOLD}==> $*${NC}"; }
 
-SERVICES="infra-loki infra-prometheus infra-grafana infra-pgadmin"
+SERVICES="infra-loki infra-prometheus infra-grafana infra-pgadmin infra-node-exporter infra-blackbox"
 
 step "Installing Quadlet files"
 mkdir -p "$QUADLET_DIR"

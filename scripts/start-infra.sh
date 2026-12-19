@@ -42,7 +42,7 @@ step "Infra stack (Loki + Promtail + Prometheus + Grafana)"
 # RTX sidecars (node_exporter, nvidia_exporter, promtail) are now managed
 # by hydra-head inside the hydra-head-rtx container (see
 # infra/hydra-head/config/node-rtx.yaml). They are no longer started here.
-SERVICES="infra-loki infra-prometheus infra-grafana infra-pgadmin infra-openwebui infra-postgres"
+SERVICES="infra-loki infra-prometheus infra-grafana infra-pgadmin infra-openwebui infra-postgres infra-node-exporter infra-blackbox"
 ALL_ACTIVE=true
 for s in $SERVICES; do
   if ! systemctl --user is-active --quiet "$s.service" 2>/dev/null; then
