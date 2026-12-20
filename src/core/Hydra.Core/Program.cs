@@ -2,6 +2,7 @@ using Hydra.Core;
 using Hydra.Core.Extensions;
 using Hydra.Core.Models;
 using Hydra.Core.Services;
+using Hydra.Core.V2;
 using Hydra.Shared;
 using Serilog;
 using Prometheus;
@@ -121,7 +122,12 @@ else
     Serilog.Log.Information("tmpfs already populated, skipping startup recovery");
 }
 
-await using var server = new StoreServer(cfg, engine, chunkStore, metadata);
+// ONE V2HeadRegistry shared by the StoreServer 0x50/0x51 head-registration
+// dispatch and the coordinator V2 DI below (HYDR-9 P1), so heads registering
+// over RPC are immediately visible to AffinityRouter / V2SchedulerService.
+var v2Heads = new V2HeadRegistry();
+
+await using var server = new StoreServer(cfg, engine, chunkStore, metadata, v2Heads);
 Console.Error.WriteLine($"[BOOT] StoreServer created, starting RPC on {cfg.Port}");
 Console.Error.Flush();
 var serverTask = server.RunAsync(ct);
@@ -183,8 +189,9 @@ if (coordEnabled)
             // OTel sink to the collector.
             builder.Logging.AddSerilog(Log.Logger);
 
-            // DI: register all coordinator services
-            builder.Services.AddCoordinator(coordCfg);
+            // DI: register all coordinator services (v2Heads is the same instance
+            // StoreServer dispatches 0x50/0x51 head registration into)
+            builder.Services.AddCoordinator(coordCfg, v2Heads);
 
             // Also register store components for shared debug endpoints
             builder.Services.AddSingleton(server);

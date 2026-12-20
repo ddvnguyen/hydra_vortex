@@ -98,8 +98,10 @@ via OCI registry (ghcr.io) with 2-layer YAML config.
 | `Hydra.Head` worker + V2 RPC bridge | ✅ Implemented | `src/core/Hydra.Head/HydraHeadWorker.cs`, `HeadRpcServer.cs` |
 | `StrataPipeAdapter` (native `strata --serve` stdio) | ✅ Implemented (HYDR-8; host gate selects `llama-shim` fallback) | `src/core/Hydra.Head/StrataPipeAdapter.cs` |
 | Hermetic stdio protocol + token-ID parity tests | ✅ Implemented | `src/core/Tests.Shared/StrataPipeProtocolTests.cs`, `TokenIdEqualityTests.cs` |
+| 0x50/0x51 head-registration dispatch → `V2HeadRegistry` (shared with coordinator V2 DI) | ✅ Implemented (HYDR-9 P1; integration branch `agent/engineer/2815eac0495a`) | `src/core/Hydra.Core/Services/StoreServer.cs`, `Program.cs`, `Extensions/CoordinatorServiceExtensions.cs` |
 
 Verified 2026-12-17: `dotnet build src/Hydra.sln -c Release` 0 errors; `Tests.Shared` 76/76 and `Tests.Core` 586/586 pass. Token-ID parity passes against real `/mnt/SSD/llama-cpp-qwen4/bin/libllama.so` (vocab-only `Qwen3.5-4B-UD-Q5_K_XL.gguf`).
+Verified 2026-12-20 (HYDR-9 P1 fix, integration branch `agent/engineer/2815eac0495a`): `Tests.Core` 621/621 (incl. 9 new `V2HeadRegistrationDispatchTests`) and `Tests.Shared` 76/76 pass; `dotnet build src/Hydra.sln` 0 errors. `Tests.E2E` requires a healthy Docker daemon for Aspire DCP - not runnable in the current sandbox.
 
 ### Model Config (models.json)
 | Model Alias | Mode | GPUs | Status |

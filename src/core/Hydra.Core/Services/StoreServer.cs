@@ -3,7 +3,9 @@ using System.IO.Pipelines;
 using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
+using Hydra.Core.V2;
 using Hydra.Shared;
+using Hydra.Shared.V2;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
@@ -19,15 +21,17 @@ public sealed class StoreServer : RpcServer
 	private readonly StorageEngine _engine;
 	private readonly ChunkStore _chunkStore;
 	private readonly StoreMetadata? _metadata;
+	private readonly V2HeadRegistry? _heads;
 	private static readonly Serilog.ILogger _log = Serilog.Log.ForContext<StoreServer>();
 
-	public StoreServer(StoreConfig cfg, StorageEngine engine, ChunkStore chunkStore, StoreMetadata? metadata = null)
+	public StoreServer(StoreConfig cfg, StorageEngine engine, ChunkStore chunkStore, StoreMetadata? metadata = null, V2HeadRegistry? heads = null)
 		 : base(cfg.Host, cfg.Port)
 	{
 		_cfg = cfg;
 		_engine = engine;
 		_chunkStore = chunkStore;
 		_metadata = metadata;
+		_heads = heads;
 	}
 
 	private StoreMetadata Metadata => _metadata ?? throw new InvalidOperationException(
@@ -76,6 +80,12 @@ public sealed class StoreServer : RpcServer
 				break;
 			case OpCode.PutMeta:
 				await HandlePutMetaAsync(key, payloadLen, reader, writer, ct);
+				break;
+			case OpCode.HeadRegister:
+				await HandleHeadRegisterAsync(key, payloadLen, reader, writer, ct);
+				break;
+			case OpCode.HeadHeartbeat:
+				await HandleHeadHeartbeatAsync(key, payloadLen, reader, writer, ct);
 				break;
 			default:
 				await WriteErrorAsync(writer, $"Unknown opcode: {op}", ct);
@@ -612,6 +622,131 @@ public sealed class StoreServer : RpcServer
 		{
 			await WriteErrorAsync(writer, $"put_meta failed: {ex.Message}", ct);
 		}
+	}
+
+	// ── V2 head control plane (HYDR-9 P1) ──────────────────────────────────
+	// 0x50 HeadRegister / 0x51 HeadHeartbeat dispatch into V2HeadRegistry.
+	// StoreServer is the only RpcServer Hydra.Core runs in production (Program.cs),
+	// so the Hydra.Head registration RPCs land here. Program.cs shares ONE
+	// V2HeadRegistry instance with the coordinator V2 DI, so heads registered
+	// over RPC are immediately visible to AffinityRouter / V2SchedulerService.
+	//
+	// The AgentServer switch was deliberately NOT wired: nothing in src ever
+	// constructs AgentServer, so it has no registry to dispatch into.
+
+	private async Task HandleHeadRegisterAsync(
+		string key, long payloadLen, PipeReader reader, PipeWriter writer, CancellationToken ct)
+	{
+		if (_heads is null)
+		{
+			await WriteErrorAsync(writer, "V2 head registry not configured", ct, StatusCode.NotImplemented);
+			return;
+		}
+
+		HeadRegisterPayload reg;
+		try
+		{
+			var buf = await ReadPayloadAsync(reader, payloadLen, ct);
+			reg = HydraV2Codec.ReadHeadRegister(buf);
+		}
+		catch (InvalidDataException ex)
+		{
+			// A malformed payload must not escape HandleAsync: RpcServer treats a
+			// leaked InvalidDataException as a framing error and drops the
+			// connection without writing a response. Answer BadRequest instead.
+			await WriteErrorAsync(writer, $"head_register rejected: {ex.Message}", ct, StatusCode.BadRequest);
+			return;
+		}
+
+		if (reg.AbiVersion != HydraV2Abi.AbiVersion)
+		{
+			await WriteErrorAsync(writer,
+				$"head_register abi mismatch: got {reg.AbiVersion}, expected {HydraV2Abi.AbiVersion}",
+				ct, StatusCode.BadRequest);
+			return;
+		}
+
+		// The ABI-locked payload (hydra_ipc.h) carries no engine/endpoint fields,
+		// so engine identity falls back to the same env defaults the V2 scheduler
+		// template uses — that keeps AffinityRouter's engine match consistent.
+		// The head's V2 RPC endpoint is its UDS socket (RpcV2HeadControl prefers
+		// SocketPath); same-host POC-1 topology assumed.
+		var engine = Environment.GetEnvironmentVariable("HYDRA_V2_ENGINE") ?? "llama-shim";
+		var engineVersion = Environment.GetEnvironmentVariable("HYDRA_V2_ENGINE_VERSION") ?? "abi1";
+		var socketPath = Environment.GetEnvironmentVariable("HYDRA_V2_HEAD_SOCKET") ?? "/tmp/hydra-head.sock";
+
+		try
+		{
+			_heads.Register(new V2HeadInfo(
+				Id: key,
+				Engine: engine,
+				EngineVersion: engineVersion,
+				FreeSlots: (int)Math.Clamp((long)reg.MaxConcurrent, 0, int.MaxValue),
+				Healthy: true,
+				SocketPath: socketPath));
+		}
+		catch (ArgumentException ex)
+		{
+			// V2HeadRegistry.Register throws on a blank head id; the request key
+			// (Environment.MachineName on the head side) is the node id.
+			await WriteErrorAsync(writer, $"head_register rejected: {ex.Message}", ct, StatusCode.BadRequest);
+			return;
+		}
+
+		// Wire contract (HydraV2Wire.cs): response meta carries the slot budget.
+		var meta = $$"""{"slot_budget":{{(long)reg.MaxConcurrent}}}""";
+		var metaBytes = Encoding.UTF8.GetBytes(meta);
+		await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, (uint)metaBytes.Length, 0, ct);
+		await WriteMetaAsync(writer, meta, ct);
+
+		_log.Information("v2_head_registered Head={Head} Engine={Engine} MaxSlots={Slots} VramBytes={Vram} Gpus={Gpus}",
+			key, engine, (long)reg.MaxConcurrent, reg.TotalVramBytes, reg.GpuCount);
+	}
+
+	private async Task HandleHeadHeartbeatAsync(
+		string key, long payloadLen, PipeReader reader, PipeWriter writer, CancellationToken ct)
+	{
+		if (_heads is null)
+		{
+			await WriteErrorAsync(writer, "V2 head registry not configured", ct, StatusCode.NotImplemented);
+			return;
+		}
+
+		HeadHeartbeatPayload hb;
+		try
+		{
+			var buf = await ReadPayloadAsync(reader, payloadLen, ct);
+			hb = HydraV2Codec.ReadHeadHeartbeat(buf);
+		}
+		catch (InvalidDataException ex)
+		{
+			await WriteErrorAsync(writer, $"head_heartbeat rejected: {ex.Message}", ct, StatusCode.BadRequest);
+			return;
+		}
+
+		if (hb.AbiVersion != HydraV2Abi.AbiVersion)
+		{
+			await WriteErrorAsync(writer,
+				$"head_heartbeat abi mismatch: got {hb.AbiVersion}, expected {HydraV2Abi.AbiVersion}",
+				ct, StatusCode.BadRequest);
+			return;
+		}
+
+		if (!_heads.TryGet(key, out _))
+		{
+			// Honest NotFound for a head this Core process never saw (e.g. Core
+			// restarted after the head booted — heads register only once, at boot;
+			// re-registering on NotFound is a documented Phase-2 gap).
+			await WriteErrorAsync(writer, $"unknown head '{key}'", ct, StatusCode.NotFound);
+			return;
+		}
+
+		// Receipt of the heartbeat IS the liveness proof; a saturated head stays
+		// healthy — AffinityRouter excludes it via its FreeSlots > 0 filter.
+		_heads.Heartbeat(key, (int)Math.Clamp((long)hb.FreeSlots, 0, int.MaxValue), healthy: true);
+
+		// Wire contract: response status only.
+		await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, 0, 0, ct);
 	}
 
 	private async Task<int> RunGCAsync(CancellationToken ct)

@@ -13,7 +13,7 @@ namespace Hydra.Core.Extensions;
 
 public static class CoordinatorServiceExtensions
 {
-    public static IServiceCollection AddCoordinator(this IServiceCollection services, CoordinatorConfig config)
+    public static IServiceCollection AddCoordinator(this IServiceCollection services, CoordinatorConfig config, V2HeadRegistry? v2Heads = null)
     {
 		// Config
 		services.AddSingleton(config);
@@ -64,7 +64,7 @@ public static class CoordinatorServiceExtensions
         services.AddSingleton<ICompletionProxyService>(sp => new CompletionProxyService(config.LlamaRequestTimeoutS));
         if (config.V2Enabled)
         {
-            RegisterV2Scheduler(services);
+            RegisterV2Scheduler(services, v2Heads);
         }
         else
         {
@@ -165,10 +165,13 @@ public static class CoordinatorServiceExtensions
     /// HYDRA_V2_ENABLED=true: register the parallel V2 scheduler and its
     /// metadata-only directory. No V1 scheduler/Store/HTTP-proxy construction.
     /// </summary>
-    private static void RegisterV2Scheduler(IServiceCollection services)
+    /// <param name="v2Heads">Registry instance shared with the StoreServer
+    /// 0x50/0x51 head-registration dispatch (Program.cs). When null, a fresh
+    /// registry is created (embedded/test hosts without an RPC front door).</param>
+    private static void RegisterV2Scheduler(IServiceCollection services, V2HeadRegistry? v2Heads = null)
     {
         services.AddSingleton<PrefixDirectory>();
-        services.AddSingleton<V2HeadRegistry>();
+        services.AddSingleton(v2Heads ?? new V2HeadRegistry());
         services.AddSingleton<AffinityRouter>();
         services.AddSingleton<IV2HeadControl, RpcV2HeadControl>();
         services.AddSingleton<IV2Tokenizer>(_ => new VocabLlamaTokenizer(
