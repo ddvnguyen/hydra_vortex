@@ -113,6 +113,8 @@ Verified 2026-12-17: `dotnet build src/Hydra.sln -c Release` 0 errors; `Tests.Sh
 
 Verified 2026-12-20: `dotnet build src/Hydra.sln -v q` 0 errors; `Tests.Core` 620/620 and `Tests.Shared` 76/76 pass. The branch also carries the HYDR-7 V2 merge (`5af6928f5` — V2 registry, scheduler, affinity router, prefix directory), which has never reached `main`; per the HYDR-13 base-branch note, the single PR lands HYDR-7 together with this dispatch fix.
 
+CI note (HYDR-14): the two `MalformedFrame_*DropsConnection` tests asserted `ConnectionCount > before` at a single instant while `RpcServer` increments that counter from its accept loop after starting the connection handler; on a loaded runner the response can reach the client before the increment. The assertions now poll briefly for the fresh connection (test-only; no product-behavior change).
+
 ### Model Config (models.json)
 | Model Alias | Mode | GPUs | Status |
 |-------------|------|------|--------|
