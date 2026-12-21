@@ -98,13 +98,42 @@ public class HydraHeadWorker : IAsyncDisposable
         var payloadBytes = new byte[HydraV2Abi.HeadRegisterSize];
         HydraV2Codec.WriteHeadRegister(payloadBytes, registerPayload);
 
-        var response = await _coreClient!.RequestAsync(
-            OpCode.HeadRegister, Environment.MachineName, payloadBytes, traceId: "", ct);
+        // HYDR-13: registration must never take the head down. Core may still
+        // be booting (or an older Core without 0x50/0x51 dispatch may be up),
+        // so retry with exponential backoff and degrade to a warning: the head
+        // keeps serving locally and stays invisible to V2 scheduling until a
+        // later registration succeeds.
+        const int maxAttempts = 5;
+        for (int attempt = 0; attempt < maxAttempts; attempt++)
+        {
+            try
+            {
+                var response = await _coreClient!.RequestAsync(
+                    OpCode.HeadRegister, Environment.MachineName, payloadBytes, traceId: "", ct,
+                    requestTimeoutOverride: TimeSpan.FromSeconds(15), payloadIdleBudget: null);
 
-        if ((StatusCode)response.Status != StatusCode.Ok)
-            throw new InvalidOperationException($"Registration failed: {response.Status}");
+                if ((StatusCode)response.Status == StatusCode.Ok)
+                {
+                    Console.WriteLine("[Head] Successfully registered with Hydra.Core");
+                    return;
+                }
 
-        Console.WriteLine("[Head] Successfully registered with Hydra.Core");
+                Console.WriteLine($"[Head] HEAD_REGISTER rejected by Core (status {response.Status}); attempt {attempt + 1}/{maxAttempts}");
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Head] HEAD_REGISTER attempt {attempt + 1}/{maxAttempts} failed: {ex.Message}");
+            }
+
+            if (attempt < maxAttempts - 1)
+                await Task.Delay(TimeSpan.FromSeconds(Math.Pow(2, attempt)), ct);
+        }
+
+        Console.WriteLine($"[Head] WARNING: not registered with Hydra.Core after {maxAttempts} attempts; continuing unregistered (V2 scheduling will not see this head)");
     }
 
     private async Task InitializeEngineAdapterAsync(CancellationToken ct)

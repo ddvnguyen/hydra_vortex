@@ -4,6 +4,7 @@ using Hydra.Core.Models;
 using Hydra.Core.Repositories;
 using Hydra.Shared;
 using Hydra.Core.Services;
+using Hydra.Core.V2;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Hosting;
@@ -12,7 +13,7 @@ namespace Hydra.Core.Extensions;
 
 public static class CoordinatorServiceExtensions
 {
-    public static IServiceCollection AddCoordinator(this IServiceCollection services, CoordinatorConfig config)
+    public static IServiceCollection AddCoordinator(this IServiceCollection services, CoordinatorConfig config, V2HeadRegistry? headRegistry = null)
     {
 		// Config
 		services.AddSingleton(config);
@@ -61,20 +62,28 @@ public static class CoordinatorServiceExtensions
 
         // Services
         services.AddSingleton<ICompletionProxyService>(sp => new CompletionProxyService(config.LlamaRequestTimeoutS));
-        services.AddSingleton<IWorkerScheduler, WorkerSchedulerService>(sp =>
+        if (config.V2Enabled)
         {
-            var cfg = sp.GetRequiredService<CoordinatorConfig>();
-            var ledger = sp.GetRequiredService<ISessionLedger>();
-            var tracker = sp.GetRequiredService<IWorkerTracker>();
-            var proxy = sp.GetRequiredService<ICompletionProxyService>();
-            var health = sp.GetRequiredService<IHealthMonitorService>();
-            var storeClient = new Hydra.Shared.RpcClient(cfg.StoreHost, cfg.StorePort);
-            var log = Serilog.Log.ForContext("component", "coordinator");
-            var chunkCache = cfg.EnableChunks
-                ? sp.GetRequiredService<LocalChunkCache>()
-                : null;
-            return new WorkerSchedulerService(cfg, ledger, tracker, proxy, health, storeClient, sp, log, chunkCache);
-        });
+            RegisterV2Scheduler(services, headRegistry);
+        }
+        else
+        {
+            // V1 path is byte-for-byte unchanged when HYDRA_V2_ENABLED is false.
+            services.AddSingleton<IWorkerScheduler, WorkerSchedulerService>(sp =>
+            {
+                var cfg = sp.GetRequiredService<CoordinatorConfig>();
+                var ledger = sp.GetRequiredService<ISessionLedger>();
+                var tracker = sp.GetRequiredService<IWorkerTracker>();
+                var proxy = sp.GetRequiredService<ICompletionProxyService>();
+                var health = sp.GetRequiredService<IHealthMonitorService>();
+                var storeClient = new Hydra.Shared.RpcClient(cfg.StoreHost, cfg.StorePort);
+                var log = Serilog.Log.ForContext("component", "coordinator");
+                var chunkCache = cfg.EnableChunks
+                    ? sp.GetRequiredService<LocalChunkCache>()
+                    : null;
+                return new WorkerSchedulerService(cfg, ledger, tracker, proxy, health, storeClient, sp, log, chunkCache);
+            });
+        }
 
 		services.AddSingleton<IHealthMonitorService, HealthMonitorService>(sp =>
 		{
@@ -150,6 +159,34 @@ public static class CoordinatorServiceExtensions
             .AddControllersAsServices();
 
         return services;
+    }
+
+    /// <summary>
+    /// HYDRA_V2_ENABLED=true: register the parallel V2 scheduler and its
+    /// metadata-only directory. No V1 scheduler/Store/HTTP-proxy construction.
+    /// </summary>
+    private static void RegisterV2Scheduler(IServiceCollection services, V2HeadRegistry? headRegistry = null)
+    {
+        services.AddSingleton<PrefixDirectory>();
+        // HYDR-13: use the registry instance the RPC layer (StoreServer)
+        // dispatches HEAD_REGISTER/HEAD_HEARTBEAT into, so the V2 scheduler
+        // sees the same heads. Fall back to a fresh registry when the host
+        // did not supply one.
+        services.AddSingleton(headRegistry ?? new V2HeadRegistry());
+        services.AddSingleton<AffinityRouter>();
+        services.AddSingleton<IV2HeadControl, RpcV2HeadControl>();
+        services.AddSingleton<IV2Tokenizer>(_ => new VocabLlamaTokenizer(
+            Environment.GetEnvironmentVariable("HYDRA_V2_MODEL_PATH")
+                ?? throw new InvalidOperationException("HYDRA_V2_MODEL_PATH is required when HYDRA_V2_ENABLED=true"),
+            Environment.GetEnvironmentVariable("HYDRA_V2_LIBLLAMA")));
+        services.AddSingleton<IWorkerScheduler>(sp => new V2SchedulerService(
+            sp.GetRequiredService<IV2Tokenizer>(),
+            sp.GetRequiredService<PrefixDirectory>(),
+            sp.GetRequiredService<V2HeadRegistry>(),
+            sp.GetRequiredService<AffinityRouter>(),
+            sp.GetRequiredService<IV2HeadControl>(),
+            Serilog.Log.ForContext("component", "v2-scheduler")));
+        Serilog.Log.Information("scheduler_registration mode=V2 (V1 scheduler bypassed)");
     }
 }
 

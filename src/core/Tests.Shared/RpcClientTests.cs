@@ -299,8 +299,7 @@ public class RpcClientTests : IAsyncLifetime
             "trace-after", cts.Token);
 
         Assert.Equal((byte)StatusCode.Ok, r2.Status);
-        Assert.True(server.ConnectionCount > before,
-            "expected a fresh connection after the framing error");
+        await WaitForFreshConnectionAsync(server, before, cts.Token);
     }
 
     [Fact]
@@ -331,8 +330,24 @@ public class RpcClientTests : IAsyncLifetime
             "trace-after-neg", cts.Token);
 
         Assert.Equal((byte)StatusCode.Ok, r2.Status);
+        await WaitForFreshConnectionAsync(server, before, cts.Token);
+    }
+
+    /// <summary>
+    /// The server counts accepted connections from its accept loop after it has
+    /// started the per-connection handler, so the counter can lag behind the
+    /// response observed by the client on a loaded CI runner. Poll briefly for
+    /// the fresh connection instead of asserting at one instant; a client that
+    /// genuinely reused the desynced socket still fails with both counts shown.
+    /// </summary>
+    private static async Task WaitForFreshConnectionAsync(
+        TestRpcServer server, int before, CancellationToken ct)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (server.ConnectionCount <= before && DateTime.UtcNow < deadline)
+            await Task.Delay(10, ct);
         Assert.True(server.ConnectionCount > before,
-            "expected a fresh connection after the framing error");
+            $"expected a fresh connection after the framing error (before={before}, after={server.ConnectionCount})");
     }
 
     [Fact]
