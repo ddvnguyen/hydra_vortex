@@ -9,7 +9,7 @@ scrape_configs:
   # ── Infra: node exporters ──────────────────────────────────────────
   - job_name: node-exporter-ddv-server-00
     static_configs:
-      - targets: ["localhost:9100"]
+      - targets: ["100.127.245.31:9100"]
         labels:
           instance: ddv-server-00
           role: node
@@ -18,7 +18,7 @@ scrape_configs:
   # unit, port 9100) via infra/node-exporter/install-server01.sh.
   - job_name: node-exporter-server-01
     static_configs:
-      - targets: ["100.108.233.103:9100"]
+      - targets: ["10.10.10.1:9100"]
         labels:
           instance: cachyos-server-01
           role: node
