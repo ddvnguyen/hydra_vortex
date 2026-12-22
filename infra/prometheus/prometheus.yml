@@ -23,6 +23,21 @@ scrape_configs:
           instance: cachyos-server-01
           role: node
 
+  # Phone servers (Void + runit, no Docker): lightweight node_exporter only.
+  - job_name: node-exporter-flip5-server-03
+    static_configs:
+      - targets: ["100.89.68.62:9100"]
+        labels:
+          instance: flip5-server-03
+          role: node
+
+  - job_name: node-exporter-12s-server-02
+    static_configs:
+      - targets: ["100.103.20.7:9100"]
+        labels:
+          instance: 12s-server-02
+          role: node
+
   # ── Infra: blackbox probes ─────────────────────────────────────────
   - job_name: blackbox-http
     metrics_path: /probe
