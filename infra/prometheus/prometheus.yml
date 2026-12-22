@@ -65,7 +65,7 @@ scrape_configs:
       - source_labels: [__param_target]
         target_label: instance
       - target_label: __address__
-        replacement: localhost:9115
+        replacement: blackbox:9115
 
   - job_name: blackbox-https-incus
     metrics_path: /probe
@@ -82,7 +82,7 @@ scrape_configs:
       - source_labels: [__param_target]
         target_label: instance
       - target_label: __address__
-        replacement: localhost:9115
+        replacement: blackbox:9115
 
   # ── Hydra inference targets (all down — separate card for revival) ─
   # These jobs are kept but commented out until hydra services are
