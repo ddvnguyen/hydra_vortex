@@ -38,6 +38,10 @@ scrape_configs:
           - https://dsh-z.ddvnguyen.com
           - https://dsh-v.ddvnguyen.com
           - https://multica.ddvnguyen.com
+          - https://approve.ddvnguyen.com
+          - https://komodo.ddvnguyen.com
+          - https://vault.ddvnguyen.com
+          - https://id.ddvnguyen.com
         labels:
           role: probe
     relabel_configs:
