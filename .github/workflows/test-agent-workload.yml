@@ -43,6 +43,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # GHA concurrency only serializes GHA jobs; Komodo Actions take the
+      # same host flock /mnt/workspace/hydra-live-rig.lock (correction #6).
+      - name: Acquire host hydra-live-rig lock
+        run: bash scripts/ci/hydra-live-rig-lock.sh acquire
+
       - name: Reset stale .NET build servers
         # This runner is also the host for the live GPU inference stack, so
         # it can be under enough memory pressure to abort the CLR mid-startup
@@ -136,3 +141,7 @@ jobs:
           name: agent-workload-results-${{ github.run_number }}
           path: TestResults/*.trx
           retention-days: 30
+
+      - name: Release host hydra-live-rig lock
+        if: always()
+        run: bash scripts/ci/hydra-live-rig-lock.sh release

@@ -377,10 +377,38 @@ deploy_shared_setup() {
   # at job end ("Cleaning up orphan processes", JobExtension.cs) — regardless
   # of session/cgroup. Strip it so core's conmon doesn't inherit the marker.
   unset RUNNER_TRACKING_ID 2>/dev/null || true
-  if ! podman compose -f infra/docker-compose.hydra.yml up -d core 2>&1 | tail -10; then
+  export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+  CORE_BEFORE="none"
+  if [ "${HYDRA_CORE_REBUILD:-0}" = "1" ]; then
+    CORE_BEFORE=$(podman inspect hydra-system_core_1 --format '{{.Created}}' 2>/dev/null || echo none)
+    # #590: both heads declare depends_on: core, so podman refuses to
+    # remove/recreate core while they exist. Reap them before the
+    # force-recreate; the caller brings them back after setup.
+    for c in $(podman ps -a --filter name=hydra-system_head- --format '{{.Names}}'); do
+      podman rm -f "$c" 2>/dev/null || true
+    done
+  fi
+  CORE_UP_ARGS=(-d)
+  if [ "${HYDRA_CORE_REBUILD:-0}" = "1" ]; then
+    CORE_UP_ARGS+=(--force-recreate)
+  fi
+  # Run compose-up inside a transient systemd user scope, like the heads:
+  # komodo-periphery has KillMode=control-group, so a conmon left in the
+  # Periphery service cgroup would be killed when Periphery restarts.
+  if ! setsid --wait systemd-run --user --scope --collect \
+      --unit="hydra-core-deploy-$(date +%s)-$BASHPID" \
+      podman compose -f infra/docker-compose.hydra.yml up "${CORE_UP_ARGS[@]}" core 2>&1 | tail -10; then
     die "podman compose up (core) failed — check the output above. Common causes: HYDRA_HEAD_AUTH_TOKEN not exported, image not built, or userns conflict."
   fi
-  ok "Compose up: core in pod hydra-system"
+  if [ "${HYDRA_CORE_REBUILD:-0}" = "1" ]; then
+    CORE_AFTER=$(podman inspect hydra-system_core_1 --format '{{.Created}}' 2>/dev/null || echo none)
+    [ "$CORE_AFTER" != "none" ] || die "core container missing after compose up — deploy failed (#590)"
+    if [ "$CORE_BEFORE" != "none" ] && [ "$CORE_AFTER" = "$CORE_BEFORE" ]; then
+      die "core container was NOT recreated (stale deploy — #590)"
+    fi
+    ok "Core recreated: $CORE_BEFORE -> $CORE_AFTER"
+  fi
+  ok "Compose up: core in pod hydra-system (systemd scope)"
 
   step "Waiting for core health"
   for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
