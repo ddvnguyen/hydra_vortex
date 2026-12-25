@@ -133,14 +133,14 @@ public sealed class VocabLlamaTokenizer : IV2Tokenizer
             Marshal.Copy(textBytes, 0, textPtr, textBytes.Length);
             Marshal.WriteByte(textPtr, textBytes.Length, 0);
 
-            // First call with a null buffer returns the token count.
-            var count = _tokenize(_vocab, textPtr, textBytes.Length, IntPtr.Zero, 0, true, false);
-            if (count <= 0) throw new InvalidDataException($"llama_tokenize failed ({count})");
+            // With no buffer, llama_tokenize returns the needed count as a negative number.
+            var count = -_tokenize(_vocab, textPtr, textBytes.Length, IntPtr.Zero, 0, true, true);
+            if (count <= 0) throw new InvalidDataException($"llama_tokenize failed ({-count})");
 
             var tokenPtr = Marshal.AllocHGlobal(count * sizeof(int));
             try
             {
-                var written = _tokenize(_vocab, textPtr, textBytes.Length, tokenPtr, count, true, false);
+                var written = _tokenize(_vocab, textPtr, textBytes.Length, tokenPtr, count, true, true);
                 if (written <= 0 || written > count) throw new InvalidDataException($"llama_tokenize wrote {written}/{count} tokens");
                 var tokens = new int[written];
                 Marshal.Copy(tokenPtr, tokens, 0, written);

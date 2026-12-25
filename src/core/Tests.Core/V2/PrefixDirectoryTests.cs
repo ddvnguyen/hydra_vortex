@@ -53,4 +53,20 @@ public sealed class PrefixDirectoryTests
         Assert.Equal(1, dir.EvictHead("head-b"));
         Assert.True(dir.Lookup(compat, 3)[0].Evicted);
     }
+
+    [Fact]
+    public void BindSlot_Replaces_Only_That_Slots_Blocks()
+    {
+        var dir = new PrefixDirectory();
+        var compat = V2Fixtures.Template();
+        dir.BindSlot(compat, [1, 2, 3], "head-a", 0, 1);
+        dir.BindSlot(compat, [1, 2], "head-a", 1, 2);
+        dir.BindSlot(compat, [1, 9], "head-a", 0, 3);
+
+        Assert.Equal([0, 1], dir.Lookup(compat, 1).Select(e => e.SlotId).Order());
+        Assert.Equal(1, Assert.Single(dir.Lookup(compat, 2)).SlotId);
+        Assert.Empty(dir.Lookup(compat, 3));
+        Assert.Equal(0, Assert.Single(dir.Lookup(compat, 9)).SlotId);
+        Assert.Equal(4, dir.EntryCount);
+    }
 }

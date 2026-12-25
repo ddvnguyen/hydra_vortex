@@ -1,5 +1,3 @@
-using System.Collections.Concurrent;
-
 namespace Hydra.Core.V2;
 
 /// <summary>
@@ -14,27 +12,114 @@ public sealed record V2HeadInfo(
     bool Healthy,
     string? Host = null,
     int RpcPort = 0,
-    string? SocketPath = null);
+    string? SocketPath = null,
+    string? Endpoint = null);
 
+/// <summary>
+/// Live Heads. Main is the only dispatcher, so between heartbeats the free-slot
+/// count is derived from what Main itself has in flight; otherwise a burst of
+/// requests would all see the same stale number and pile onto one Head.
+/// </summary>
 public sealed class V2HeadRegistry
 {
-    private readonly ConcurrentDictionary<string, V2HeadInfo> _heads = new(StringComparer.Ordinal);
+    /// <summary>A Head that misses this window (4 heartbeats) is not routable.</summary>
+    public static readonly TimeSpan StaleAfter = TimeSpan.FromSeconds(20);
+
+    private sealed class State
+    {
+        public required V2HeadInfo Info;
+        public int Capacity;
+        public int InFlight;
+        public long LastSeen;
+    }
+
+    private readonly object _gate = new();
+    private readonly Dictionary<string, State> _heads = new(StringComparer.Ordinal);
 
     public void Register(V2HeadInfo head)
     {
         if (string.IsNullOrWhiteSpace(head.Id)) throw new ArgumentException("head id is required", nameof(head));
-        _heads[head.Id] = head;
+        lock (_gate)
+        {
+            var inFlight = _heads.TryGetValue(head.Id, out var old) ? old.InFlight : 0;
+            _heads[head.Id] = new State
+            {
+                Info = head, InFlight = inFlight, Capacity = head.FreeSlots, LastSeen = Environment.TickCount64,
+            };
+        }
     }
 
     public void Heartbeat(string id, int freeSlots, bool healthy)
     {
-        if (!_heads.TryGetValue(id, out var head)) return;
-        _heads[id] = head with { FreeSlots = freeSlots, Healthy = healthy };
+        lock (_gate)
+        {
+            if (!_heads.TryGetValue(id, out var s)) return;
+            s.Info = s.Info with { Healthy = healthy };
+            s.Capacity = freeSlots + s.InFlight;
+            s.LastSeen = Environment.TickCount64;
+        }
     }
 
-    public bool TryGet(string id, out V2HeadInfo head) => _heads.TryGetValue(id, out head!);
+    /// <summary>Stop routing to a Head until its next heartbeat.</summary>
+    public void MarkUnavailable(string id)
+    {
+        lock (_gate)
+            if (_heads.TryGetValue(id, out var s)) s.Info = s.Info with { Healthy = false };
+    }
 
-    public IReadOnlyList<V2HeadInfo> Snapshot() => _heads.Values.ToArray();
+    /// <summary>Count a request against a Head until the returned lease is disposed.</summary>
+    public IDisposable BeginDispatch(string id)
+    {
+        lock (_gate)
+        {
+            if (!_heads.TryGetValue(id, out var s))
+                throw new InvalidOperationException($"V2 Head '{id}' is not registered");
+            s.InFlight++;
+        }
+        return new Lease(this, id);
+    }
 
-    public void Unregister(string id) => _heads.TryRemove(id, out _);
+    /// <summary>True when a live Head is full only because of work Main dispatched.</summary>
+    public bool AnyBusy(string engine)
+    {
+        lock (_gate)
+            return _heads.Values.Any(s => s.InFlight > 0 && Project(s) is { Healthy: true, FreeSlots: 0 } h
+                && string.Equals(h.Engine, engine, StringComparison.OrdinalIgnoreCase));
+    }
+
+    public bool TryGet(string id, out V2HeadInfo head)
+    {
+        lock (_gate)
+        {
+            head = _heads.TryGetValue(id, out var s) ? Project(s) : null!;
+            return head is not null;
+        }
+    }
+
+    public IReadOnlyList<V2HeadInfo> Snapshot()
+    {
+        lock (_gate) return _heads.Values.Select(Project).ToArray();
+    }
+
+    public void Unregister(string id)
+    {
+        lock (_gate) _heads.Remove(id);
+    }
+
+    private static V2HeadInfo Project(State s) => s.Info with
+    {
+        FreeSlots = Math.Max(0, s.Capacity - s.InFlight),
+        Healthy = s.Info.Healthy && Environment.TickCount64 - s.LastSeen < (long)StaleAfter.TotalMilliseconds,
+    };
+
+    private sealed class Lease(V2HeadRegistry owner, string id) : IDisposable
+    {
+        private int _done;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _done, 1) != 0) return;
+            lock (owner._gate)
+                if (owner._heads.TryGetValue(id, out var s) && s.InFlight > 0) s.InFlight--;
+        }
+    }
 }

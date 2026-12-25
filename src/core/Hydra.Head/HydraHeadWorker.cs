@@ -1,4 +1,4 @@
-using System.Text;
+using System.Runtime.CompilerServices;
 using Hydra.Shared;
 using Hydra.Shared.V2;
 
@@ -11,6 +11,7 @@ namespace Hydra.Head;
 /// </summary>
 public class HydraHeadWorker : IAsyncDisposable
 {
+    private readonly string _headId;
     private readonly string _coreHost;
     private readonly int _corePort;
     private readonly string _engineUdsPath;
@@ -26,8 +27,9 @@ public class HydraHeadWorker : IAsyncDisposable
     private int _activeSlots;
 
     public HydraHeadWorker(string coreHost, int corePort, string engineUdsPath, string headRpcUdsPath,
-        long totalVramBytes = 12L * 1024 * 1024 * 1024)
+        long totalVramBytes = 12L * 1024 * 1024 * 1024, string? headId = null)
     {
+        _headId = string.IsNullOrWhiteSpace(headId) ? Environment.MachineName : headId;
         _coreHost = coreHost;
         _corePort = corePort;
         _engineUdsPath = engineUdsPath;
@@ -45,11 +47,11 @@ public class HydraHeadWorker : IAsyncDisposable
         Console.WriteLine($"[Head] Boot ID: {_bootId}");
 
         await ConnectToCoreAsync(token);
-        await RegisterWithCoreAsync(token);
+        // Register last: Core routes to a Head as soon as it is registered.
         await InitializeEngineAdapterAsync(token);
-
-        var heartbeatTask = HeartbeatLoopAsync(token);
         var rpcTask = RunRpcServerAsync(token);
+        await RegisterWithCoreAsync(token);
+        var heartbeatTask = HeartbeatLoopAsync(token);
 
         try
         {
@@ -93,9 +95,11 @@ public class HydraHeadWorker : IAsyncDisposable
             GpuCount: 1,
             TotalVramBytes: (ulong)_totalVramBytes,
             MaxConcurrent: MaxConcurrentSlots,
-            BootId: (ulong)_bootId);
+            BootId: (ulong)_bootId,
+            Endpoint: _headRpcUdsPath);
 
-        var payloadBytes = new byte[HydraV2Abi.HeadRegisterSize];
+        var endpointBytes = System.Text.Encoding.UTF8.GetByteCount(_headRpcUdsPath);
+        var payloadBytes = new byte[HydraV2Abi.HeadRegisterSize + endpointBytes];
         HydraV2Codec.WriteHeadRegister(payloadBytes, registerPayload);
 
         // HYDR-13: registration must never take the head down. Core may still
@@ -109,7 +113,7 @@ public class HydraHeadWorker : IAsyncDisposable
             try
             {
                 var response = await _coreClient!.RequestAsync(
-                    OpCode.HeadRegister, Environment.MachineName, payloadBytes, traceId: "", ct,
+                    OpCode.HeadRegister, _headId, payloadBytes, traceId: "", ct,
                     requestTimeoutOverride: TimeSpan.FromSeconds(15), payloadIdleBudget: null);
 
                 if ((StatusCode)response.Status == StatusCode.Ok)
@@ -152,17 +156,24 @@ public class HydraHeadWorker : IAsyncDisposable
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                // No heartbeat without an engine: Core drops this Head from routing
+                // and takes it back on the first heartbeat after the engine returns.
+                if (_engineAdapter is ITokenTraceAdapter engine && !await engine.ProbeAsync(ct))
+                {
+                    Console.WriteLine("[Head] Engine is not answering; heartbeat skipped");
+                    continue;
+                }
                 var uptime = DateTime.UtcNow - _startTime;
                 var payload = new HeadHeartbeatPayload(
                     AbiVersion: HydraV2Abi.AbiVersion,
                     ActiveSlots: (ushort)_activeSlots,
-                    FreeSlots: (ushort)(MaxConcurrentSlots - _activeSlots),
+                    FreeSlots: (ushort)Math.Max(0, MaxConcurrentSlots - _activeSlots),
                     UptimeMs: (ulong)uptime.TotalMilliseconds,
                     LastEvictTsMs: 0,
                     QueueDepth: 0);
                 var payloadBytes = new byte[HydraV2Abi.HeadHeartbeatSize];
                 HydraV2Codec.WriteHeadHeartbeat(payloadBytes, payload);
-                await _coreClient!.RequestAsync(OpCode.HeadHeartbeat, Environment.MachineName,
+                await _coreClient!.RequestAsync(OpCode.HeadHeartbeat, _headId,
                     payloadBytes, traceId: "", ct);
             }
             catch (OperationCanceledException) { break; }
@@ -174,42 +185,36 @@ public class HydraHeadWorker : IAsyncDisposable
     private async Task RunRpcServerAsync(CancellationToken ct)
     {
         Console.WriteLine($"[Head] Hosting V2 RPC endpoint at {_headRpcUdsPath}");
-        _rpcServer = new HeadRpcServer(this, _headRpcUdsPath);
+        // "host:port" when Core is on another machine, otherwise a UDS path.
+        var colon = _headRpcUdsPath.LastIndexOf(':');
+        _rpcServer = !_headRpcUdsPath.Contains('/') && colon > 0
+            ? new HeadRpcServer(this, _headRpcUdsPath[..colon], int.Parse(_headRpcUdsPath[(colon + 1)..]))
+            : new HeadRpcServer(this, _headRpcUdsPath);
         await _rpcServer.RunAsync(ct);
     }
 
-    /// <summary>Bridge a Main V2 EXEC_REQUEST to llama-shim and collect the decoded text.</summary>
-    internal async Task<string> ExecuteViaAdapterAsync(
-        ulong requestId, ExecRequestPayload exec, ReadOnlyMemory<byte> trace, CancellationToken ct)
+    /// <summary>Bridge a Main V2 EXEC_REQUEST to the engine, token by token.</summary>
+    internal async IAsyncEnumerable<EngineToken> ExecuteViaAdapterAsync(
+        ulong requestId, ExecRequestPayload exec, ReadOnlyMemory<byte> trace,
+        Func<EngineExecInfo, Task> onAccepted, [EnumeratorCancellation] CancellationToken ct)
     {
-        var adapter = _engineAdapter ?? throw new InvalidOperationException("Engine adapter not initialized");
-        if (!adapter.IsHealthy) throw new InvalidOperationException("Engine adapter is not healthy");
-
-        if ((exec.DecodeMode & 0x01) != 0 && adapter is not ITokenTraceAdapter)
-            throw new InvalidOperationException("Adapter cannot accept binary prompt token IDs");
+        if (_engineAdapter is not ITokenTraceAdapter { IsHealthy: true } adapter)
+            throw new InvalidOperationException("Engine adapter is not ready for token-trace execution");
 
         Interlocked.Increment(ref _activeSlots);
+        var produced = 0;
         try
         {
-            var text = new StringBuilder();
-            if (adapter is ITokenTraceAdapter traceAdapter)
+            await foreach (var token in adapter.ExecuteWithTraceAsync(exec, trace, ct, onAccepted))
             {
-                await foreach (var token in traceAdapter.ExecuteWithTraceAsync(exec, trace, ct))
-                    text.Append(token.Text);
+                produced++;
+                yield return token;
             }
-            else
-            {
-                var prompt = Encoding.UTF8.GetString(trace.Span);
-                // Text-free adapters (e.g. stdio pipe) surface tokens through their
-                // own protocol; only the trace-capable shim streams text pieces here.
-                await foreach (var _ in adapter.ExecuteAsync(exec, prompt, ct)) { }
-            }
-            Console.WriteLine($"[Head] request {requestId} completed: {text.Length} chars");
-            return text.ToString();
         }
         finally
         {
             Interlocked.Decrement(ref _activeSlots);
+            Console.WriteLine($"[Head] request {requestId} ended: {produced} tokens");
         }
     }
 

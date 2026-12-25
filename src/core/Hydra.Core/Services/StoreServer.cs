@@ -683,15 +683,40 @@ public sealed class StoreServer : RpcServer
 			}
 
 			var host = (client.Client.RemoteEndPoint as System.Net.IPEndPoint)?.Address.ToString();
+			// Parse the dial-back endpoint carried in the registration (UDS path
+			// or host:port). Falls back to the peer address + port 0 when the
+			// head registered without an endpoint (legacy/older heads).
+			var endpoint = reg.Endpoint;
+			string? socketPath = null;
+			int rpcPort = 0;
+			if (!string.IsNullOrWhiteSpace(endpoint))
+			{
+				if (endpoint.Contains('/') || !endpoint.Contains(':'))
+				{
+					socketPath = endpoint;
+				}
+				else
+				{
+					var idx = endpoint.LastIndexOf(':');
+					if (idx > 0)
+					{
+						host = endpoint.Substring(0, idx);
+						int.TryParse(endpoint.Substring(idx + 1), out rpcPort);
+					}
+				}
+			}
 			var info = new V2HeadInfo(
 				Id: key,
-				// The 32-byte register payload carries no engine identity; this
+				// The register payload carries no engine identity; this
 				// Core's only head implementation is the llama.cpp shim head.
-				Engine: "llama",
+				Engine: "llama-shim",
 				EngineVersion: "0.0.0",
 				FreeSlots: (int)Math.Min(reg.MaxConcurrent, (ulong)int.MaxValue),
 				Healthy: true,
-				Host: host);
+				Host: host,
+				RpcPort: rpcPort,
+				SocketPath: socketPath,
+				Endpoint: endpoint);
 
 			_headRegistry.Register(info);
 

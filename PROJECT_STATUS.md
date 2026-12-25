@@ -79,7 +79,7 @@ via OCI registry (ghcr.io) with 2-layer YAML config.
 | Strict CompatTuple + metadata-only PrefixDirectory (POC1-4) | ✅ Implemented, hermetic-tested | `src/core/Hydra.Core/V2/` |
 | vocab_only GGUF tokenizer + 128-token chained SHA-256 | ✅ Implemented, P/Invoke libllama | `VocabLlamaTokenizer.cs`, `BlockHashChain.cs` |
 | Longest-prefix Head affinity + suffix-recompute fallback | ✅ Implemented | `AffinityRouter.cs` |
-| Hydra.Head + engine adapters (POC1-2 / POC1-3) | ⏳ sibling work in progress | HYDR-6 / HYDR-8 |
+| Hydra.Head + engine adapters (POC1-2 / POC1-3) | ✅ Implemented | `src/core/Hydra.Head/`, `engines/llama-shim/` |
 
 ### Engine Config Push
 | Component | Status | Location |
@@ -114,6 +114,35 @@ Verified 2026-12-17: `dotnet build src/Hydra.sln -c Release` 0 errors; `Tests.Sh
 Verified 2026-12-20: `dotnet build src/Hydra.sln -v q` 0 errors; `Tests.Core` 620/620 and `Tests.Shared` 76/76 pass. The branch also carries the HYDR-7 V2 merge (`5af6928f5` — V2 registry, scheduler, affinity router, prefix directory), which has never reached `main`; per the HYDR-13 base-branch note, the single PR lands HYDR-7 together with this dispatch fix.
 
 CI note (HYDR-14): the two `MalformedFrame_*DropsConnection` tests asserted `ConnectionCount > before` at a single instant while `RpcServer` increments that counter from its accept loop after starting the connection handler; on a loaded runner the response can reach the client before the increment. The assertions now poll briefly for the fresh connection (test-only; no product-behavior change).
+
+### V2 Dual-Head Path (HYDR-9; PR pending, not merged)
+| Component | Status | Location |
+|-----------|--------|----------|
+| KV prefix reuse in `llama-shim` (4 sequence slots, LCP reuse, recurrent-state snapshots) | ✅ Live-verified | `engines/llama-shim/llama_shim.cpp` |
+| Token streaming Core -> Head -> engine, one connection per EXEC | ✅ Live-verified | `V2HeadControl.cs`, `HeadRpcServer.cs`, `LlamaShimAdapter.cs` |
+| In-flight slot accounting, queueing, stale-Head detection | ✅ Unit-tested + live | `V2HeadRegistry.cs`, `V2SchedulerService.cs` |
+| Head with a dead engine leaves routing; unstarted requests move to another Head | ✅ Unit-tested | `HydraHeadWorker.cs`, `V2SchedulerService.cs` |
+| OpenAI response shape and SSE on the V2 edge | ✅ Implemented | `V2SchedulerService.cs` |
+| Head RPC over `host:port` (P100 VM) | ✅ Live-verified | `src/core/Hydra.Head/Program.cs` |
+| V2 mode runs no internal HTTP (no V1 health polling, no debug listener) | ✅ Live-verified | `CoordinatorServiceExtensions.cs`, `Program.cs` |
+| Dual-Head gate soak (opt-in, `HYDRA_V2_GATE=1`) | ✅ Passes | `src/core/Tests.LiveRig/V2DualHeadGateTests.cs` |
+
+Known limits: each `llama-shim` decodes one request at a time (no cross-slot batching); a
+Head does not re-register after a Core restart; `SLOT_EVICT` is ignored by the shim.
+
+Gate evidence (2026-12-25, Qwen3.5-9B Q4_K_M, 8 workers), commit `7d64203fb`:
+- 4-minute soak: 352 requests, 0 errors, both Heads busy together for 247 s; 252 of 264
+  follow-up turns reused KV (engine-reported).
+- 70 s soak with the P100 started by `scripts/start-poc1-p100-head.sh`, which pins Head and
+  engine to one vCPU: 128 requests, 0 errors, 96 of 96 follow-ups reused KV. `ENGINE_INFO`
+  RTT over UDS: RTX 3060 median 0.07 ms, p95 0.20 ms; P100 median 0.12 ms, p95 1.16 ms.
+- Owner decision: the "< 0.5 ms" criterion is judged on the median with the P100 pinned, so
+  it passes. Unpinned, the P100 median was 0.52 ms.
+
+Capacity limit: 2 Heads x 4 slots = 8 cached conversations. A ninth evicts another one's KV,
+and that can cascade: one stray request during a full-load soak caused 5 cold follow-ups and
+failed the 90% reuse check on the P100 (26 of 29).
+Engine crash under load: requests in flight on that engine fail; new ones go to the other Head.
 
 ### Model Config (models.json)
 | Model Alias | Mode | GPUs | Status |
