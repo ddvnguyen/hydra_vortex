@@ -31,7 +31,7 @@ namespace Hydra.Shared.V2;
 /// incompatibly; both sides must match or the conformance test fails.</summary>
 public static class HydraV2Abi
 {
-    public const ushort AbiVersion = 1;
+    public const ushort AbiVersion = 2;
     public const int  HeadRegisterSize   = 32;
     public const int  HeadHeartbeatSize  = 34;
     public const int  PrefixDeltaSize    = 28;
@@ -42,16 +42,20 @@ public static class HydraV2Abi
 }
 
 /// <summary>HEAD_REGISTER (0x50): a Hydra.Head announces itself to Hydra.Core.
-/// Key = UTF-8 node id; TraceLen = 0. Response meta carries the slot budget.</summary>
-[StructLayout(LayoutKind.Explicit, Size = 32)]
+/// Key = UTF-8 node id; TraceLen = 0. Response meta carries the slot budget.
+/// Endpoint (UDS path and/or host:port) is variable-length and travels in the
+/// framing payload AFTER the fixed 32-byte struct (see HydraV2Codec); it is
+/// NOT part of the fixed packed layout, so the cross-language struct size
+/// stays 32 bytes. Null/empty means "no dial-back endpoint" (legacy).</summary>
 public readonly record struct HeadRegisterPayload(
-    [field: FieldOffset(0)] ushort AbiVersion,  // 0
-    [field: FieldOffset(2)] byte Flags,  // 2
-    [field: FieldOffset(3)] uint GpuCount,  // 3
-    [field: FieldOffset(8)] ulong TotalVramBytes,  // 8
-    [field: FieldOffset(16)] ulong MaxConcurrent,  // 16
-    [field: FieldOffset(24)] ulong BootId  // 24
-); // 32 bytes
+    ushort AbiVersion,  // 0
+    byte Flags,  // 2
+    uint GpuCount,  // 3
+    ulong TotalVramBytes,  // 8
+    ulong MaxConcurrent,  // 16
+    ulong BootId,  // 24
+    string? Endpoint = null  // variable-length, trailing in the payload
+); // 32 bytes fixed + optional endpoint
 
 /// <summary>HEAD_HEARTBEAT (0x51): periodic liveness + slot pressure report.
 /// Key = node id. Response status only.</summary>
@@ -125,25 +129,45 @@ public static class HydraV2Codec
 {
     public static void WriteHeadRegister(Span<byte> buf, HeadRegisterPayload p)
     {
-        EnsureSize(buf, HydraV2Abi.HeadRegisterSize, nameof(HeadRegisterPayload));
+        // Fixed 32-byte part + optional trailing endpoint UTF-8 bytes.
+        if (buf.Length < HydraV2Abi.HeadRegisterSize)
+            throw new InvalidDataException(
+                $"{nameof(HeadRegisterPayload)} payload length {buf.Length} < fixed {HydraV2Abi.HeadRegisterSize}");
         BinaryPrimitives.WriteUInt16LittleEndian(buf, p.AbiVersion);
         buf[2] = p.Flags;
         BinaryPrimitives.WriteUInt32LittleEndian(buf[3..], p.GpuCount);
         BinaryPrimitives.WriteUInt64LittleEndian(buf[8..], p.TotalVramBytes);
         BinaryPrimitives.WriteUInt64LittleEndian(buf[16..], p.MaxConcurrent);
         BinaryPrimitives.WriteUInt64LittleEndian(buf[24..], p.BootId);
+        // Variable-length endpoint travels in the framing payload after the
+        // fixed struct (PayloadLen covers both parts).
+        var ep = p.Endpoint;
+        if (!string.IsNullOrEmpty(ep))
+        {
+            var epBytes = Encoding.UTF8.GetBytes(ep!);
+            if (buf.Length < HydraV2Abi.HeadRegisterSize + epBytes.Length)
+                throw new InvalidDataException(
+                    $"{nameof(HeadRegisterPayload)} buffer too small for endpoint ({buf.Length} < {HydraV2Abi.HeadRegisterSize + epBytes.Length})");
+            epBytes.CopyTo(buf[HydraV2Abi.HeadRegisterSize..]);
+        }
     }
 
     public static HeadRegisterPayload ReadHeadRegister(ReadOnlySpan<byte> buf)
     {
-        EnsureSize(buf, HydraV2Abi.HeadRegisterSize, nameof(HeadRegisterPayload));
+        if (buf.Length < HydraV2Abi.HeadRegisterSize)
+            throw new InvalidDataException(
+                $"{nameof(HeadRegisterPayload)} payload length {buf.Length} < fixed {HydraV2Abi.HeadRegisterSize}");
+        string? endpoint = null;
+        if (buf.Length > HydraV2Abi.HeadRegisterSize)
+            endpoint = Encoding.UTF8.GetString(buf[HydraV2Abi.HeadRegisterSize..]);
         return new HeadRegisterPayload(
             BinaryPrimitives.ReadUInt16LittleEndian(buf),
             buf[2],
             BinaryPrimitives.ReadUInt32LittleEndian(buf[3..]),
             BinaryPrimitives.ReadUInt64LittleEndian(buf[8..]),
             BinaryPrimitives.ReadUInt64LittleEndian(buf[16..]),
-            BinaryPrimitives.ReadUInt64LittleEndian(buf[24..]));
+            BinaryPrimitives.ReadUInt64LittleEndian(buf[24..]),
+            endpoint);
     }
 
     public static void WriteHeadHeartbeat(Span<byte> buf, HeadHeartbeatPayload p)

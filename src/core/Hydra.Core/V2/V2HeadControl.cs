@@ -47,10 +47,24 @@ public sealed class RpcV2HeadControl : IV2HeadControl
     private readonly ConcurrentDictionary<string, RpcClient> _clients = new(StringComparer.Ordinal);
 
     private RpcClient ClientFor(V2HeadInfo head) => _clients.GetOrAdd(head.Id, _ =>
-        head.SocketPath is { Length: > 0 }
-            ? new RpcClient(head.SocketPath)
-            : new RpcClient(head.Host ?? throw new InvalidOperationException($"Head {head.Id} has no endpoint"),
-                head.RpcPort));
+    {
+        // Prefer an explicit dial-back endpoint (UDS path or host:port) when the
+        // registry recorded one; fall back to SocketPath/RpcPort, then to the
+        // peer address captured at registration time.
+        var ep = head.Endpoint;
+        if (!string.IsNullOrWhiteSpace(ep))
+        {
+            if (ep.Contains('/') || !ep.Contains(':'))
+                return new RpcClient(ep);
+            var idx = ep.LastIndexOf(':');
+            if (idx > 0 && int.TryParse(ep.Substring(idx + 1), out var port))
+                return new RpcClient(ep.Substring(0, idx), port);
+        }
+        if (head.SocketPath is { Length: > 0 })
+            return new RpcClient(head.SocketPath);
+        return new RpcClient(head.Host ?? throw new InvalidOperationException($"Head {head.Id} has no endpoint"),
+            head.RpcPort);
+    });
 
     public async Task<V2ExecResult> ExecuteAsync(V2ExecRequest request, CancellationToken ct)
     {

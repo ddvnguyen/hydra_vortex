@@ -14,7 +14,8 @@ public sealed record V2HeadInfo(
     bool Healthy,
     string? Host = null,
     int RpcPort = 0,
-    string? SocketPath = null);
+    string? SocketPath = null,
+    string? Endpoint = null);
 
 public sealed class V2HeadRegistry
 {

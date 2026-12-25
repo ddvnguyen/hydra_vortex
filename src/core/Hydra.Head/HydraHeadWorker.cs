@@ -93,9 +93,11 @@ public class HydraHeadWorker : IAsyncDisposable
             GpuCount: 1,
             TotalVramBytes: (ulong)_totalVramBytes,
             MaxConcurrent: MaxConcurrentSlots,
-            BootId: (ulong)_bootId);
+            BootId: (ulong)_bootId,
+            Endpoint: _headRpcUdsPath);
 
-        var payloadBytes = new byte[HydraV2Abi.HeadRegisterSize];
+        var endpointBytes = System.Text.Encoding.UTF8.GetByteCount(_headRpcUdsPath);
+        var payloadBytes = new byte[HydraV2Abi.HeadRegisterSize + endpointBytes];
         HydraV2Codec.WriteHeadRegister(payloadBytes, registerPayload);
 
         // HYDR-13: registration must never take the head down. Core may still

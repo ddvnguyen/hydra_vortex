@@ -89,7 +89,7 @@ meta_len      payload_len  payload — raw bytes (streamed)
 ### Head Registration Operations (V2)
 ```
 0x50  HEAD_REGISTER   A Hydra.Head announces itself to Hydra.Core.
-                      Request:  key=<node id>, payload=HeadRegisterPayload (32 bytes)
+                      Request:  key=<node id>, payload=HeadRegisterPayload (32 bytes + optional endpoint)
                       Response: meta={"slot_budget":<N>,"abi_version":<v>}
 0x51  HEAD_HEARTBEAT  Periodic liveness + slot-pressure report from a registered head.
                       Request:  key=<node id>, payload=HeadHeartbeatPayload (34 bytes)
@@ -110,10 +110,10 @@ Payloads are the packed little-endian structs from
 size/offset conformance is asserted in `Tests.Shared/EngineAbiTests.cs`).
 `TraceLen` is 0 for both requests.
 
-#### 0x50 HEAD_REGISTER — request payload (32 bytes, packed)
+#### 0x50 HEAD_REGISTER — request payload (32 bytes fixed + optional endpoint)
 | Offset | Type | Field | Meaning |
 |-------:|------|-------|---------|
-| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 1) |
+| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 2) |
 | 2 | u8 | Flags | Reserved capability flags |
 | 3 | u32 | GpuCount | GPUs managed by this head |
 | 8 | u64 | TotalVramBytes | Aggregate VRAM across the head's GPUs |
@@ -136,7 +136,7 @@ alive, but nothing is recorded.
 #### 0x51 HEAD_HEARTBEAT — request payload (34 bytes, packed)
 | Offset | Type | Field | Meaning |
 |-------:|------|-------|---------|
-| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 1) |
+| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 2) |
 | 2 | u32 | ActiveSlots | Slots currently occupied |
 | 6 | u32 | FreeSlots | Slots currently free — updates the head's registry `FreeSlots` |
 | 10 | u64 | UptimeMs | Head uptime (ms) |
