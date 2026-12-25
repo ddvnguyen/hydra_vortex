@@ -156,86 +156,32 @@ else
   fi
 fi
 
-echo "== old-ref core fallback (real dispatch condition) =="
-# Simulate a ref that predates the rebuild-aware script and assert the wrapper
-# would run the reviewed core apply instead of deploy-hydra-head.sh.
-old="$TEST_ROOT/old-checkout"
-git -C "$REPO" worktree add -f "$old" HEAD >/dev/null 2>&1
-sed -i '/HYDRA_CORE_REBUILD/d' "$old/scripts/deploy-hydra-head.sh"
-if grep -q HYDRA_CORE_REBUILD "$old/scripts/deploy-hydra-head.sh"; then
-  echo "FAIL: simulated old ref still supports HYDRA_CORE_REBUILD"; fail=1
+echo "== old-ref core path (real dispatch, builds core) =="
+# The attached test runs the wrapper against a stubbed podman and asserts that
+# an old ref (main, no rebuild support) still BUILDS core instead of running a
+# dead apply script. FAIL on the broken head, PASS with the one-path fix.
+if bash scripts/deploy/test-old-ref-core.sh; then
+  echo "PASS: old-ref core path builds core (test-old-ref-core.sh)"
 else
-  echo "PASS: simulated old ref lacks HYDRA_CORE_REBUILD"
+  echo "FAIL: old-ref core path does not build core (test-old-ref-core.sh)"; fail=1
 fi
-# Extract the wrapper's real dispatch expression and run it against both refs.
-if bash -c '
-  set -euo pipefail
-  CHECKOUT="$1"
-  if [ ! -f "$CHECKOUT/scripts/deploy-hydra-head.sh" ] || \
-     ! grep -q "HYDRA_CORE_REBUILD" "$CHECKOUT/scripts/deploy-hydra-head.sh"; then
-    echo "hydra-deploy-core-apply.sh"
-  else
-    echo "deploy-hydra-head.sh"
-  fi
-' _ "$old" >/dev/null 2>&1; then
-  # the check above is the same expression; run it for real and compare
-  choice_old="$(bash -c 'set -euo pipefail
-    CHECKOUT="$1"
-    if [ ! -f "$CHECKOUT/scripts/deploy-hydra-head.sh" ] || \
-       ! grep -q "HYDRA_CORE_REBUILD" "$CHECKOUT/scripts/deploy-hydra-head.sh"; then
-      echo hydra-deploy-core-apply.sh
-    else
-      echo deploy-hydra-head.sh
-    fi' _ "$old")"
-  if [ "$choice_old" = "hydra-deploy-core-apply.sh" ]; then
-    echo "PASS: old-ref fallback selects the reviewed core apply"
-  else
-    echo "FAIL: old-ref fallback still uses deploy-hydra-head.sh ($choice_old)"; fail=1
-  fi
-  choice_new="$(bash -c 'set -euo pipefail
-    CHECKOUT="$1"
-    if [ ! -f "$CHECKOUT/scripts/deploy-hydra-head.sh" ] || \
-       ! grep -q "HYDRA_CORE_REBUILD" "$CHECKOUT/scripts/deploy-hydra-head.sh"; then
-      echo hydra-deploy-core-apply.sh
-    else
-      echo deploy-hydra-head.sh
-    fi' _ "$REPO")"
-  if [ "$choice_new" = "deploy-hydra-head.sh" ]; then
-    echo "PASS: current ref uses deploy-hydra-head.sh"
-  else
-    echo "FAIL: current ref does not use deploy-hydra-head.sh ($choice_new)"; fail=1
-  fi
-fi
-git -C "$REPO" worktree remove --force "$old" >/dev/null 2>&1 || true
 
-echo "== core apply wiring =="
-if grep -q 'HYDRA_CORE_REBUILD' scripts/deploy/hydra-deploy-core-apply.sh && \
-   grep -q 'hydra-deploy-core-apply.sh' scripts/deploy/hydra-deploy-core.sh && \
-   grep -q -- '--force-recreate' scripts/deploy/hydra-deploy-core-apply.sh && \
-   grep -q 'NOT recreated' scripts/deploy/hydra-deploy-core-apply.sh; then
-  echo "PASS: core apply exists, is wired, force-recreates core and fails on #590 stale"
+echo "== core rebuild wiring =="
+# The apply script is gone; the wrapper must copy its own reviewed script and
+# run the single rebuild path, and deploy-core.yml keeps the #590 recreate proof.
+if [ ! -f scripts/deploy/hydra-deploy-core-apply.sh ] && \
+   grep -q 'cp "$(dirname "$SELF")/../deploy-hydra-head.sh"' scripts/deploy/hydra-deploy-core.sh && \
+   grep -q "HYDRA_CORE_REBUILD=1" scripts/deploy/hydra-deploy-core.sh && \
+   grep -q 'bash scripts/deploy-hydra-head.sh rtx+rtx3060' scripts/deploy/hydra-deploy-core.sh; then
+  echo "PASS: wrapper uses the single rebuild path (no dead apply script)"
 else
-  echo "FAIL: core apply is missing/miswired"; fail=1
+  echo "FAIL: wrapper is not wired to the single rebuild path"; fail=1
 fi
-# the reviewed GHA deploy-core.yml still carries the Created-timestamp check
 if grep -q 'CORE_BEFORE' .github/workflows/deploy-core.yml && \
    grep -q 'CORE_AFTER' .github/workflows/deploy-core.yml; then
   echo "PASS: deploy-core.yml keeps the #590 recreate proof"
 else
   echo "FAIL: deploy-core.yml lost the recreate proof"; fail=1
-fi
-# the wrapper must never call a deploy-hydra-head.sh that lacks the rebuild flag
-if bash -c 'set -euo pipefail
-  CHECKOUT="$1"
-  if [ ! -f "$CHECKOUT/scripts/deploy-hydra-head.sh" ] || \
-     ! grep -q "HYDRA_CORE_REBUILD" "$CHECKOUT/scripts/deploy-hydra-head.sh"; then
-    echo hydra-deploy-core-apply.sh
-  else
-    echo deploy-hydra-head.sh
-  fi' _ "$REPO" | grep -q '^deploy-hydra-head.sh$'; then
-  echo "PASS: current ref uses deploy-hydra-head.sh"
-else
-  echo "FAIL: current ref does not use deploy-hydra-head.sh"; fail=1
 fi
 
 echo "== GHA deploy workflows take the host lock =="

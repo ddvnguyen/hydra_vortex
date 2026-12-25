@@ -169,25 +169,17 @@ log "Expected engine for recreated heads: ${PIN_SOURCE} ${EXPECTED_DIGEST}"
 # ── Build + core/heads deploy (core starts in a systemd user scope because
 #    komodo-periphery has KillMode=control-group; --force-recreate proves a
 #    fresh core, #590) ───────────────────────────────────────────────────────
-if [ ! -f "$CHECKOUT/scripts/deploy-hydra-head.sh" ] || \
-   ! grep -q 'HYDRA_CORE_REBUILD' "$CHECKOUT/scripts/deploy-hydra-head.sh"; then
-  # The deployed ref predates the rebuild-aware script (or is a ref without
-  # it): run this wrapper's own copy of the reviewed core apply, which is the
-  # script of record from .github/workflows/deploy-core.yml. A
-  # deploy-hydra-head.sh from that ref would still run plain `up -d core`
-  # (no recreate, no systemd scope, no host cleanup) and report success
-  # while the OLD core stays live (#590).
-  log "deployed ref has no HYDRA_CORE_REBUILD support — running the reviewed core-apply block"
-  HYDRA_CORE_REBUILD=1 bash scripts/deploy/hydra-deploy-core-apply.sh "$CHECKOUT" \
-    || die "reviewed core apply failed"
-  log "Verified core recreated (reviewed apply)"
-else
-  bash scripts/set-profile.sh moe >/dev/null
-  export HYDRA_CORE_REBUILD=1
-  # The core rebuild must run against THIS checkout's scripts (the same ref
-  # the action deploys), not whatever the deployed ref happens to contain.
-  bash scripts/deploy-hydra-head.sh rtx+rtx3060
+# One path for every ref: when the deployed ref predates the rebuild-aware
+# script, copy this wrapper's own reviewed deploy-hydra-head.sh into the
+# checkout first, so an old/rollback ref still builds + force-recreates core
+# with proof instead of running plain `up -d core` (#590). The core rebuild
+# then runs against the checkout's scripts (the same ref the action deploys).
+if ! grep -q 'HYDRA_CORE_REBUILD' scripts/deploy-hydra-head.sh 2>/dev/null; then
+  cp "$(dirname "$SELF")/../deploy-hydra-head.sh" scripts/deploy-hydra-head.sh
 fi
+bash scripts/set-profile.sh moe >/dev/null
+export HYDRA_CORE_REBUILD=1
+bash scripts/deploy-hydra-head.sh rtx+rtx3060
 
 # ── Verify coordinator health and engine digests (#632 tripwire) ────────────
 log "Verifying coordinator health"
