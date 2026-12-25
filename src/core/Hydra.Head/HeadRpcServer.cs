@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.IO.Pipelines;
 using System.Net.Sockets;
 using System.Text;
@@ -15,7 +16,7 @@ namespace Hydra.Head;
 ///     ExecRequestPayload + binary token-id trace that llama-shim expects.
 ///   SLOT_EVICT   (0x56) - 17B HydraV2SlotEvict payload, acknowledged locally.
 ///   ABORT        (0x55) - 9B HydraV2Abort payload, forwarded to the adapter.
-/// No KV bytes traverse this path; only token metadata and the final text.
+/// No KV bytes traverse this path; only token metadata and token text.
 /// </summary>
 internal sealed class HeadRpcServer : RpcServer
 {
@@ -40,7 +41,7 @@ internal sealed class HeadRpcServer : RpcServer
             switch (op)
             {
                 case OpCode.ExecRequest:
-                    await HandleExecAsync(key, payloadLen, reader, writer, ct);
+                    await HandleExecAsync(key, payloadLen, reader, writer, client, ct);
                     return;
                 case OpCode.SlotEvict:
                 {
@@ -82,7 +83,7 @@ internal sealed class HeadRpcServer : RpcServer
         }
     }
 
-    private async Task HandleExecAsync(string key, long payloadLen, PipeReader reader, PipeWriter writer, CancellationToken ct)
+    private async Task HandleExecAsync(string key, long payloadLen, PipeReader reader, PipeWriter writer, TcpClient client, CancellationToken ct)
     {
         var payload = await ReadPayloadAsync(reader, payloadLen, ct);
         using var json = JsonDocument.Parse(payload);
@@ -128,18 +129,40 @@ internal sealed class HeadRpcServer : RpcServer
             TopP: topP);
 
         Console.WriteLine($"[HeadRpc] EXEC_REQUEST key={key} id={requestId} tokens_or_bytes={trace.Length} mode={decodeMode} max={exec.MaxTokens}");
-        string text = await _worker.ExecuteViaAdapterAsync(requestId, exec, trace, ct);
 
-        // Mirror RpcV2HeadControl's response envelope exactly.
-        var result = JsonSerializer.SerializeToUtf8Bytes(new
+        // Accepted: Ok header + JSON meta, then the shim's own framing relayed
+        // as is: [u32 len][28B TokenEvent + text bytes]*, [u32 0].
+        var accepted = false;
+        try
         {
-            slot_id = 0,
-            text,
-            kv_bytes_through_main = 0,
-        });
-        await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, 0, (ulong)result.Length, ct);
-        await WritePayloadAsync(writer, result, ct);
-        await writer.FlushAsync(ct);
+            await foreach (var token in _worker.ExecuteViaAdapterAsync(requestId, exec, trace, async info =>
+            {
+                var meta = JsonSerializer.Serialize(new { slot_id = info.SlotId, cached_tokens = info.CachedTokens });
+                accepted = true;
+                await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, (uint)Encoding.UTF8.GetByteCount(meta), 0, ct);
+                await WriteMetaAsync(writer, meta, ct);
+            }, ct))
+            {
+                var frame = new byte[4 + HydraV2Abi.TokenEventSize + token.Text.Length];
+                BinaryPrimitives.WriteUInt32LittleEndian(frame, (uint)(frame.Length - 4));
+                HydraV2Codec.WriteTokenEvent(frame.AsSpan(4, HydraV2Abi.TokenEventSize), token.Event);
+                token.Text.Span.CopyTo(frame.AsSpan(4 + HydraV2Abi.TokenEventSize));
+                await WritePayloadAsync(writer, frame, ct);
+            }
+            await WritePayloadAsync(writer, new byte[4], ct);
+        }
+        catch (Exception ex) when (!ct.IsCancellationRequested)
+        {
+            Console.WriteLine($"[HeadRpc] EXEC_REQUEST id={requestId} failed: {ex.Message}");
+            if (accepted)
+            {
+                // Mid-stream: closing without the zero frame is the failure signal.
+                client.Close();
+                return;
+            }
+            await WriteResponseHeaderAsync(writer, (byte)StatusCode.Error, (uint)Encoding.UTF8.GetByteCount(ex.Message), 0, ct);
+            await WriteMetaAsync(writer, ex.Message, ct);
+        }
     }
 
     private static byte[] TokenIdsToBytes(IReadOnlyList<int> ids)

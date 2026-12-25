@@ -295,3 +295,14 @@ systemctl --user status infra-renderer infra-grafana infra-prometheus infra-loki
 | 2026-07-14 | Added `hydra_prefix_save_failures_total` counter back to `CoordinatorMetrics` (had been dropped by the w246-fix rebase) | #433 |
 | 2026-07-14 | C# n_past guard for prefix-checkpoint save/restore | #428, #429 |
 | earlier | Promoted to current architecture | (multiple PRs) |
+
+## Hydra V2 (opt-in)
+
+| Variable | Used by | Meaning |
+|----------|---------|---------|
+| `HYDRA_V2_ENABLED` | Hydra.Core | `true` routes chat completions to registered V2 Heads and turns off V1 HTTP health polling and the debug listener |
+| `HYDRA_V2_MODEL_PATH` | Hydra.Core | GGUF opened vocab-only for tokenization |
+| `HYDRA_V2_LIBLLAMA` | Hydra.Core | `libllama.so` used for tokenization |
+| `OTEL_SDK_DISABLED` | Hydra.Core | `true` turns off the OTLP/HTTP log sink |
+| `HYDRA_SHIM_TOKEN_TS`, `HYDRA_HEAD_TOKEN_TS` | llama-shim, Hydra.Head | File that receives `request_id token monotonic_ns` per token, for relay latency |
+| `HYDRA_V2_GATE`, `HYDRA_V2_GATE_SECONDS`, `HYDRA_V2_GATE_WORKERS`, `HYDRA_V2_GATE_REPORT` | Tests.LiveRig | Enable and size the dual-Head gate soak; JSON report path |

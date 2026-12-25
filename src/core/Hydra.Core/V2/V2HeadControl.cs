@@ -1,4 +1,7 @@
+using System.Buffers.Binary;
 using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -24,7 +27,8 @@ public sealed record V2ExecResult(
     int SlotId,
     long KvBytesThroughMain,
     IAsyncEnumerable<byte[]>? Stream,
-    string? Text);
+    string? Text,
+    int CachedTokens = 0);
 
 /// <summary>
 /// Test seam for the Main ↔ Head control plane. Implementations must never
@@ -46,7 +50,7 @@ public sealed class RpcV2HeadControl : IV2HeadControl
 {
     private readonly ConcurrentDictionary<string, RpcClient> _clients = new(StringComparer.Ordinal);
 
-    private RpcClient ClientFor(V2HeadInfo head) => _clients.GetOrAdd(head.Id, _ =>
+    private RpcClient ClientFor(V2HeadInfo head) => _clients.GetOrAdd($"{head.Id}|{head.Endpoint}", _ =>
     {
         // Prefer an explicit dial-back endpoint (UDS path or host:port) when the
         // registry recorded one; fall back to SocketPath/RpcPort, then to the
@@ -66,6 +70,13 @@ public sealed class RpcV2HeadControl : IV2HeadControl
             head.RpcPort);
     });
 
+    /// <summary>
+    /// Starts one execution and returns once the Head has accepted it. Tokens
+    /// are then pulled from <see cref="V2ExecResult.Stream"/>, one UTF-8 piece
+    /// per token. Every execution owns its connection: executions on one Head
+    /// run concurrently, and dropping the connection cancels the request.
+    /// EXEC is never retried here because it is not idempotent.
+    /// </summary>
     public async Task<V2ExecResult> ExecuteAsync(V2ExecRequest request, CancellationToken ct)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(new
@@ -80,19 +91,72 @@ public sealed class RpcV2HeadControl : IV2HeadControl
             kv_bytes_through_main = 0,
         });
 
-        var response = await ClientFor(request.Head).RequestAsync(
-            OpCode.ExecRequest, request.RequestId, payload, request.TraceId, ct);
-        if (response.Status != (byte)StatusCode.Ok)
-            throw new IOException($"V2 EXEC_REQUEST {request.RequestId} rejected: status={response.Status} meta={response.Meta}");
+        var socket = await ConnectAsync(request.Head, ct);
+        var stream = new NetworkStream(socket, ownsSocket: true);
+        try
+        {
+            var key = Encoding.UTF8.GetBytes(request.RequestId);
+            var trace = Encoding.UTF8.GetBytes(request.TraceId);
+            var buf = new byte[Protocol.REQUEST_HEADER_SIZE + key.Length + trace.Length + payload.Length];
+            Protocol.WriteRequest(buf, Protocol.CreateRequestHeader(
+                OpCode.ExecRequest, (ushort)key.Length, (ulong)payload.Length, (ushort)trace.Length));
+            key.CopyTo(buf, Protocol.REQUEST_HEADER_SIZE);
+            trace.CopyTo(buf, Protocol.REQUEST_HEADER_SIZE + key.Length);
+            payload.CopyTo(buf, Protocol.REQUEST_HEADER_SIZE + key.Length + trace.Length);
+            await stream.WriteAsync(buf, ct);
 
-        using var json = response.Payload.Length == 0
-            ? JsonDocument.Parse("{}")
-            : JsonDocument.Parse(response.Payload);
-        var root = json.RootElement;
-        var slotId = root.TryGetProperty("slot_id", out var slot) ? slot.GetInt32() : 0;
-        var text = root.TryGetProperty("text", out var t) && t.ValueKind == JsonValueKind.String ? t.GetString() : null;
-        return new V2ExecResult(slotId, 0,
-            text is null ? null : SingleChunk(Encoding.UTF8.GetBytes(text), ct), text);
+            var hdr = new byte[Protocol.RESPONSE_HEADER_SIZE];
+            await stream.ReadExactlyAsync(hdr, ct);
+            var response = Protocol.ReadResponse(hdr);
+            var metaBuf = new byte[response.MetaLen];
+            await stream.ReadExactlyAsync(metaBuf, ct);
+            if (response.Status != (byte)StatusCode.Ok)
+                throw new IOException($"V2 EXEC_REQUEST {request.RequestId} rejected by {request.Head.Id}: " +
+                    $"status={response.Status} meta={Encoding.UTF8.GetString(metaBuf)}");
+
+            using var meta = JsonDocument.Parse(metaBuf);
+            return new V2ExecResult(
+                meta.RootElement.GetProperty("slot_id").GetInt32(), 0,
+                ReadTokensAsync(stream, ct), null,
+                meta.RootElement.GetProperty("cached_tokens").GetInt32());
+        }
+        catch
+        {
+            await stream.DisposeAsync();
+            throw;
+        }
+    }
+
+    /// <summary>[u32 len][28B TokenEvent + UTF-8 text]*, then [u32 0]. A connection
+    /// that closes before the zero frame is a failed generation, not a short one.</summary>
+    private static async IAsyncEnumerable<byte[]> ReadTokensAsync(
+        NetworkStream stream, [EnumeratorCancellation] CancellationToken ct)
+    {
+        await using var _ = stream;
+        var len = new byte[4];
+        while (true)
+        {
+            await stream.ReadExactlyAsync(len, ct);
+            var n = BinaryPrimitives.ReadUInt32LittleEndian(len);
+            if (n == 0) yield break;
+            if (n < HydraV2Abi.TokenEventSize || n > 1 << 20)
+                throw new InvalidDataException($"bad token frame length {n}");
+            var frame = new byte[n];
+            await stream.ReadExactlyAsync(frame, ct);
+            yield return frame[HydraV2Abi.TokenEventSize..];
+        }
+    }
+
+    private static async Task<Socket> ConnectAsync(V2HeadInfo head, CancellationToken ct)
+    {
+        EndPoint ep = head.SocketPath is { Length: > 0 }
+            ? new UnixDomainSocketEndPoint(head.SocketPath)
+            : new DnsEndPoint(head.Host ?? throw new InvalidOperationException($"Head {head.Id} has no endpoint"), head.RpcPort);
+        var socket = ep is UnixDomainSocketEndPoint
+            ? new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
+            : new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
+        try { await socket.ConnectAsync(ep, ct); return socket; }
+        catch { socket.Dispose(); throw; }
     }
 
     public async Task EvictSlotAsync(V2HeadInfo head, int slotId, CancellationToken ct)
@@ -102,13 +166,5 @@ public sealed class RpcV2HeadControl : IV2HeadControl
         await ClientFor(head).RequestAsync(OpCode.SlotEvict,
             slotId.ToString(System.Globalization.CultureInfo.InvariantCulture),
             payload, string.Empty, ct);
-    }
-
-    private static async IAsyncEnumerable<byte[]> SingleChunk(byte[] chunk,
-        [EnumeratorCancellation] CancellationToken ct = default)
-    {
-        await Task.Yield();
-        ct.ThrowIfCancellationRequested();
-        yield return chunk;
     }
 }

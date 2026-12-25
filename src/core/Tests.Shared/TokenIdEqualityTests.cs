@@ -152,11 +152,11 @@ public sealed class TokenIdEqualityTests
                         {
                             Marshal.Copy(text, 0, tp, text.Length);
                             Marshal.WriteByte(tp, text.Length, 0);
-                            var count = tokenize(vocab, tp, text.Length, IntPtr.Zero, 0, true, false);
+                            var count = tokenize(vocab, tp, text.Length, IntPtr.Zero, 0, true, true);
                             var outPtr = Marshal.AllocHGlobal(count * sizeof(int));
                             try
                             {
-                                var got = tokenize(vocab, tp, text.Length, outPtr, count, true, false);
+                                var got = tokenize(vocab, tp, text.Length, outPtr, count, true, true);
                                 var ids = new int[got];
                                 Marshal.Copy(outPtr, ids, 0, got);
                                 return ids;

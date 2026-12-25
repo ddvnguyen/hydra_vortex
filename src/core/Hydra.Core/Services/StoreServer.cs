@@ -709,7 +709,7 @@ public sealed class StoreServer : RpcServer
 				Id: key,
 				// The register payload carries no engine identity; this
 				// Core's only head implementation is the llama.cpp shim head.
-				Engine: "llama",
+				Engine: "llama-shim",
 				EngineVersion: "0.0.0",
 				FreeSlots: (int)Math.Min(reg.MaxConcurrent, (ulong)int.MaxValue),
 				Healthy: true,

@@ -2,8 +2,12 @@ using Hydra.Shared.V2;
 
 namespace Hydra.Head;
 
-/// <summary>One decoded step from an engine: the V2 token event plus its UTF-8 text piece.</summary>
-public readonly record struct EngineToken(TokenEventPayload Event, string Text);
+/// <summary>One decoded step from an engine: the V2 token event plus its raw text bytes
+/// (a token can hold part of a UTF-8 character).</summary>
+public readonly record struct EngineToken(TokenEventPayload Event, ReadOnlyMemory<byte> Text);
+
+/// <summary>What the engine decided when it accepted a request.</summary>
+public readonly record struct EngineExecInfo(int SlotId, int CachedTokens);
 
 /// <summary>
 /// Engine adapter boundary for Hydra.Head workers.
@@ -44,7 +48,8 @@ public interface ITokenTraceAdapter : IEngineAdapter
     IAsyncEnumerable<EngineToken> ExecuteWithTraceAsync(
         ExecRequestPayload request,
         ReadOnlyMemory<byte> trace,
-        CancellationToken ct);
+        CancellationToken ct,
+        Func<EngineExecInfo, Task>? onAccepted = null);
 }
 
 // ── POC1-3 (HYDR-8) convenience surface ───────────────────────────────────────

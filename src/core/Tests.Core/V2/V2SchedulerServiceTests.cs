@@ -71,7 +71,9 @@ public sealed class V2SchedulerServiceTests
         var chunks = new List<string>();
         await foreach (var chunk in stream)
             chunks.Add(Encoding.UTF8.GetString(chunk));
-        Assert.Equal(new[] { "ok" }, chunks);
+        Assert.All(chunks, c => Assert.StartsWith("data: ", c));
+        Assert.Contains(chunks, c => c.Contains("\"content\":\"ok\""));
+        Assert.Equal("data: [DONE]\n\n", chunks[^1]);
     }
 
     [Fact]

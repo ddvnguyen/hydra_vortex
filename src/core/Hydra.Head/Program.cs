@@ -13,10 +13,12 @@ class Program
 
         // Optional: --vram-gib <N> overrides the advertised total VRAM (GiB).
         // Defaults to 12 GiB (RTX 3060). P100 is 16 GiB; pass --vram-gib 16.
+        string? headId = null;   // --head-id <name>; defaults to the machine name
         long totalVramBytes = 12L * 1024 * 1024 * 1024;
         for (int i = 4; i < args.Length; i++)
         {
-            if (args[i] == "--vram-gib" && i + 1 < args.Length && double.TryParse(args[i + 1], out var gib))
+            if (args[i] == "--head-id" && i + 1 < args.Length) headId = args[++i];
+            else if (args[i] == "--vram-gib" && i + 1 < args.Length && double.TryParse(args[i + 1], out var gib))
             {
                 totalVramBytes = (long)(gib * 1024 * 1024 * 1024);
                 i++;
@@ -25,10 +27,10 @@ class Program
 
         Console.WriteLine($"Connecting to Hydra.Core at: {coreHost}:{corePort}");
         Console.WriteLine($"Engine adapter UDS: {engineUdsPath}");
-        Console.WriteLine($"Head RPC UDS: {headRpcUdsPath}");
+        Console.WriteLine($"Head RPC endpoint: {headRpcUdsPath}");
         Console.WriteLine($"Total VRAM advertised: {totalVramBytes / (1024 * 1024 * 1024)} GiB");
 
-        var worker = new HydraHeadWorker(coreHost, corePort, engineUdsPath, headRpcUdsPath, totalVramBytes);
+        var worker = new HydraHeadWorker(coreHost, corePort, engineUdsPath, headRpcUdsPath, totalVramBytes, headId);
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 

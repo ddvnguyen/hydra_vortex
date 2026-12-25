@@ -1,3 +1,5 @@
+using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using Hydra.Core.Services;
 using Serilog;
@@ -19,6 +21,8 @@ public sealed class V2SchedulerService : IWorkerScheduler
     private readonly IV2HeadControl _control;
     private readonly CompatTuple _template;
     private readonly ILogger _log;
+    private readonly object _routeGate = new();
+    private static readonly TimeSpan QueueTimeout = TimeSpan.FromSeconds(120);
 
     public V2SchedulerService(
         IV2Tokenizer tokenizer,
@@ -61,24 +65,24 @@ public sealed class V2SchedulerService : IWorkerScheduler
         // Zero-drift tokenization: exact GGUF vocab + GGUF-embedded chat template.
         var tokens = _tokenizer.TokenizeChat(messages);
         var hashes = BlockHashChain.Compute(tokens, _template.HashSeed, _template.BlockSize);
-        var decision = _router.Route(_template, hashes, tokens.Length, _heads, _template.BlockSize);
-        if (!_heads.TryGet(decision.HeadId, out var head))
-            throw new InvalidOperationException($"V2 Head '{decision.HeadId}' disappeared during routing");
-
-        var result = await _control.ExecuteAsync(new V2ExecRequest(
-            traceId, traceId, head, decision.Compat, tokens, hashes,
-            decision.RecomputeFromToken, maxTokens,
-            ReadFloat(request, "temperature", 0.7f), ReadFloat(request, "top_p", 0.9f)), ct);
+        var (decision, head, lease) = await AcquireHeadAsync(hashes, tokens.Length, ct);
+        V2ExecResult result;
+        try
+        {
+            result = await _control.ExecuteAsync(new V2ExecRequest(
+                traceId, traceId, head, decision.Compat, tokens, hashes,
+                decision.RecomputeFromToken, maxTokens,
+                ReadFloat(request, "temperature", 0.7f), ReadFloat(request, "top_p", 0.9f)), ct);
+        }
+        catch
+        {
+            lease.Dispose();
+            throw;
+        }
 
         // Only metadata is recorded in Main; the KV stays resident on the Head.
-        // A full prefix hit re-records nothing; fallback decisions resume at
-        // the block boundary indicated by RecomputeFromToken.
-        var fromBlock = decision.IsFallback
-            ? decision.RecomputeFromToken / _template.BlockSize
-            : decision.MatchedBlocks;
-        var now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
-        for (var i = fromBlock; i < hashes.Length; i++)
-            _directory.Record(decision.Compat, hashes[i], head.Id, result.SlotId, now);
+        _directory.BindSlot(decision.Compat, hashes, head.Id, result.SlotId,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
         LastDispatchedNode = head.Id;
         LastDispatchedModel = decision.Compat.WeightsId;
@@ -89,23 +93,124 @@ public sealed class V2SchedulerService : IWorkerScheduler
 
         _log.Information(
             "v2_route Trace={Trace} Session={Session} Head={Head} Engine={Engine} Blocks={Blocks} " +
-            "RecomputeFrom={Recompute} Reason={Reason} KvBytesThroughMain={KvBytes}",
+            "RecomputeFrom={Recompute} Reason={Reason} Slot={Slot} PromptTokens={PromptTokens} " +
+            "CachedTokens={CachedTokens} KvBytesThroughMain={KvBytes}",
             traceId, sessionId, head.Id, head.Engine, decision.MatchedBlocks,
-            decision.RecomputeFromToken, decision.Reason, result.KvBytesThroughMain);
+            decision.RecomputeFromToken, decision.Reason, result.SlotId, tokens.Length,
+            result.CachedTokens, result.KvBytesThroughMain);
 
+        var reply = new Reply($"chatcmpl-{traceId}", DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
+            decision, head, result, tokens.Length, maxTokens);
         if (IsStreaming(request))
-            return result.Stream ?? EmptyStream();
+            return StreamReplyAsync(reply, lease, ct);
 
-        return new Dictionary<string, object>
+        using (lease)
         {
-            ["head_id"] = head.Id,
-            ["engine"] = head.Engine,
-            ["prefix_blocks_hit"] = decision.MatchedBlocks,
-            ["recompute_from_token"] = decision.RecomputeFromToken,
-            ["route_reason"] = decision.Reason,
-            ["kv_bytes_through_main"] = result.KvBytesThroughMain,
-            ["text"] = result.Text ?? string.Empty,
-        };
+            var text = new MemoryStream();
+            var produced = 0;
+            if (result.Stream is not null)
+                await foreach (var piece in result.Stream.WithCancellation(ct))
+                {
+                    text.Write(piece);
+                    produced++;
+                }
+            var content = result.Text ?? Encoding.UTF8.GetString(text.ToArray());
+            var body = Envelope(reply, "chat.completion", new
+            {
+                index = 0,
+                message = new { role = "assistant", content },
+                finish_reason = produced >= maxTokens ? "length" : "stop",
+            });
+            body["usage"] = Usage(reply, produced);
+            body["text"] = content;
+            return body;
+        }
+    }
+
+    private sealed record Reply(string Id, long Created, RoutingDecision Decision, V2HeadInfo Head,
+        V2ExecResult Result, int PromptTokens, int MaxTokens);
+
+    /// <summary>OpenAI response object plus the V2 routing evidence fields.</summary>
+    private static Dictionary<string, object> Envelope(Reply r, string kind, object choice) => new()
+    {
+        ["id"] = r.Id,
+        ["object"] = kind,
+        ["created"] = r.Created,
+        ["model"] = r.Decision.Compat.WeightsId,
+        ["choices"] = new[] { choice },
+        ["head_id"] = r.Head.Id,
+        ["engine"] = r.Head.Engine,
+        ["slot_id"] = r.Result.SlotId,
+        ["prefix_blocks_hit"] = r.Decision.MatchedBlocks,
+        ["recompute_from_token"] = r.Decision.RecomputeFromToken,
+        ["route_reason"] = r.Decision.Reason,
+        ["kv_bytes_through_main"] = r.Result.KvBytesThroughMain,
+    };
+
+    private static object Usage(Reply r, int produced) => new
+    {
+        prompt_tokens = r.PromptTokens,
+        completion_tokens = produced,
+        total_tokens = r.PromptTokens + produced,
+        prompt_tokens_details = new { cached_tokens = r.Result.CachedTokens },
+    };
+
+    private static async IAsyncEnumerable<byte[]> StreamReplyAsync(
+        Reply r, IDisposable lease, [EnumeratorCancellation] CancellationToken ct)
+    {
+        using var _ = lease;
+        yield return Sse(Envelope(r, "chat.completion.chunk",
+            new { index = 0, delta = new { role = "assistant", content = "" }, finish_reason = (string?)null }));
+
+        // Tokens can split a UTF-8 character; the decoder holds partial bytes back.
+        var decoder = Encoding.UTF8.GetDecoder();
+        var produced = 0;
+        await foreach (var piece in (r.Result.Stream ?? EmptyStream()).WithCancellation(ct))
+        {
+            produced++;
+            var chars = new char[Encoding.UTF8.GetMaxCharCount(piece.Length)];
+            var n = decoder.GetChars(piece, chars, flush: false);
+            if (n == 0) continue;
+            yield return Sse(Envelope(r, "chat.completion.chunk",
+                new { index = 0, delta = new { content = new string(chars, 0, n) }, finish_reason = (string?)null }));
+        }
+
+        var last = Envelope(r, "chat.completion.chunk",
+            new { index = 0, delta = new { }, finish_reason = produced >= r.MaxTokens ? "length" : "stop" });
+        last["usage"] = Usage(r, produced);
+        yield return Sse(last);
+        yield return Encoding.UTF8.GetBytes("data: [DONE]\n\n");
+    }
+
+    private static byte[] Sse(object chunk) =>
+        Encoding.UTF8.GetBytes($"data: {JsonSerializer.Serialize(chunk)}\n\n");
+
+    /// <summary>
+    /// Route and reserve atomically so concurrent requests see each other's load.
+    /// When every matching Head is full of our own work, wait for a slot.
+    /// </summary>
+    private async Task<(RoutingDecision, V2HeadInfo, IDisposable)> AcquireHeadAsync(
+        ulong[] hashes, int promptTokens, CancellationToken ct)
+    {
+        var deadline = Environment.TickCount64 + (long)QueueTimeout.TotalMilliseconds;
+        while (true)
+        {
+            lock (_routeGate)
+            {
+                if (!_heads.AnyBusy(_template.Engine)
+                    || _heads.Snapshot().Any(h => h.Healthy && h.FreeSlots > 0
+                        && string.Equals(h.Engine, _template.Engine, StringComparison.OrdinalIgnoreCase)))
+                {
+                    var decision = _router.Route(_template, hashes, promptTokens, _heads, _template.BlockSize);
+                    if (!_heads.TryGet(decision.HeadId, out var head))
+                        throw new InvalidOperationException($"V2 Head '{decision.HeadId}' disappeared during routing");
+                    return (decision, head, _heads.BeginDispatch(head.Id));
+                }
+            }
+            if (Environment.TickCount64 > deadline)
+                throw new TimeoutException($"no V2 Head slot became free within {QueueTimeout.TotalSeconds:F0}s");
+            await Task.Delay(20, ct);
+        }
     }
 
     public Task<object> MigrateSessionAsync(string sessionId, string targetNodeName, CancellationToken ct) =>
