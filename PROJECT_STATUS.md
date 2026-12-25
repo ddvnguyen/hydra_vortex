@@ -130,12 +130,18 @@ CI note (HYDR-14): the two `MalformedFrame_*DropsConnection` tests asserted `Con
 Known limits: each `llama-shim` decodes one request at a time (no cross-slot batching); a
 Head does not re-register after a Core restart; `SLOT_EVICT` is ignored by the shim.
 
-Gate evidence (2026-12-25, commit `7d64203fb`, Qwen3.5-9B Q4_K_M, 4-minute soak, 8 workers):
-352 requests, 0 errors, both Heads busy together for 247 s; 252 of 264 follow-up turns
-reused KV (engine-reported). Engine `ENGINE_INFO` RTT over UDS under load: RTX 3060 median
-0.09 ms, p95 0.91 ms; P100 VM median 0.52 ms, p95 3.08 ms, or median 0.18 ms, p95 2.33 ms
-with Head and engine pinned to one vCPU (manual `taskset`, not automated). The "< 0.5 ms"
-criterion therefore holds for the median only, and on the P100 only when pinned.
+Gate evidence (2026-12-25, Qwen3.5-9B Q4_K_M, 8 workers), commit `7d64203fb`:
+- 4-minute soak: 352 requests, 0 errors, both Heads busy together for 247 s; 252 of 264
+  follow-up turns reused KV (engine-reported).
+- 70 s soak with the P100 started by `scripts/start-poc1-p100-head.sh`, which pins Head and
+  engine to one vCPU: 128 requests, 0 errors, 96 of 96 follow-ups reused KV. `ENGINE_INFO`
+  RTT over UDS: RTX 3060 median 0.07 ms, p95 0.20 ms; P100 median 0.12 ms, p95 1.16 ms.
+- Owner decision: the "< 0.5 ms" criterion is judged on the median with the P100 pinned, so
+  it passes. Unpinned, the P100 median was 0.52 ms.
+
+Capacity limit: 2 Heads x 4 slots = 8 cached conversations. A ninth evicts another one's KV,
+and that can cascade: one stray request during a full-load soak caused 5 cold follow-ups and
+failed the 90% reuse check on the P100 (26 of 29).
 Engine crash under load: requests in flight on that engine fail; new ones go to the other Head.
 
 ### Model Config (models.json)
