@@ -151,7 +151,7 @@ print(b.get('pulled_digest', ''))
 }
 
 log "Reconciling engine pins before head recreation"
-git fetch --depth 1 origin '+refs/heads/deploy-heads/pin-*:refs/remotes/origin/deploy-heads/pin-*' >/dev/null 2>&1 || true
+git fetch --depth 1 --prune --no-tags origin '+refs/heads/deploy-heads/pin-*:refs/remotes/origin/deploy-heads/pin-*' >/dev/null 2>&1 || true
 LATEST_PIN=$(git for-each-ref --sort=-committerdate --format='%(refname:short)' 'refs/remotes/origin/deploy-heads/pin-*' | head -n 1 || true)
 if [ -n "$LATEST_PIN" ]; then
   log "Overlaying node configs from the latest Deploy Heads pin branch: $LATEST_PIN"
@@ -169,9 +169,25 @@ log "Expected engine for recreated heads: ${PIN_SOURCE} ${EXPECTED_DIGEST}"
 # ── Build + core/heads deploy (core starts in a systemd user scope because
 #    komodo-periphery has KillMode=control-group; --force-recreate proves a
 #    fresh core, #590) ───────────────────────────────────────────────────────
-bash scripts/set-profile.sh moe >/dev/null
-export HYDRA_CORE_REBUILD=1
-bash scripts/deploy-hydra-head.sh rtx+rtx3060
+if [ ! -f "$CHECKOUT/scripts/deploy-hydra-head.sh" ] || \
+   ! grep -q 'HYDRA_CORE_REBUILD' "$CHECKOUT/scripts/deploy-hydra-head.sh"; then
+  # The deployed ref predates the rebuild-aware script (or is a ref without
+  # it): run this wrapper's own copy of the reviewed core apply, which is the
+  # script of record from .github/workflows/deploy-core.yml. A
+  # deploy-hydra-head.sh from that ref would still run plain `up -d core`
+  # (no recreate, no systemd scope, no host cleanup) and report success
+  # while the OLD core stays live (#590).
+  log "deployed ref has no HYDRA_CORE_REBUILD support — running the reviewed core-apply block"
+  HYDRA_CORE_REBUILD=1 bash scripts/deploy/hydra-deploy-core-apply.sh "$CHECKOUT" \
+    || die "reviewed core apply failed"
+  log "Verified core recreated (reviewed apply)"
+else
+  bash scripts/set-profile.sh moe >/dev/null
+  export HYDRA_CORE_REBUILD=1
+  # The core rebuild must run against THIS checkout's scripts (the same ref
+  # the action deploys), not whatever the deployed ref happens to contain.
+  bash scripts/deploy-hydra-head.sh rtx+rtx3060
+fi
 
 # ── Verify coordinator health and engine digests (#632 tripwire) ────────────
 log "Verifying coordinator health"

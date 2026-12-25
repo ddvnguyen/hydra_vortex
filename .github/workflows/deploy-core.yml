@@ -35,6 +35,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # GHA concurrency only serializes GHA jobs; Komodo Actions take the
+      # same host flock /mnt/workspace/hydra-live-rig.lock (correction #6).
+      - name: Acquire host hydra-live-rig lock
+        run: bash scripts/ci/hydra-live-rig-lock.sh acquire
+
       - name: Select profile
         run: bash scripts/set-profile.sh moe
 
@@ -329,6 +334,10 @@ jobs:
           COORD_METRICS_URL: http://localhost:9501/metrics
           STORE_HOST: 127.0.0.1
           STORE_PORT: "9500"
+
+      - name: Release host hydra-live-rig lock
+        if: always()
+        run: bash scripts/ci/hydra-live-rig-lock.sh release
 
       - name: Write summary
         if: always()
