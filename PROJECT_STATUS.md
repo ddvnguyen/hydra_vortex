@@ -130,6 +130,14 @@ CI note (HYDR-14): the two `MalformedFrame_*DropsConnection` tests asserted `Con
 Known limits: each `llama-shim` decodes one request at a time (no cross-slot batching); a
 Head does not re-register after a Core restart; `SLOT_EVICT` is ignored by the shim.
 
+Gate evidence (2026-12-25, commit `7d64203fb`, Qwen3.5-9B Q4_K_M, 4-minute soak, 8 workers):
+352 requests, 0 errors, both Heads busy together for 247 s; 252 of 264 follow-up turns
+reused KV (engine-reported). Engine `ENGINE_INFO` RTT over UDS under load: RTX 3060 median
+0.09 ms, p95 0.91 ms; P100 VM median 0.52 ms, p95 3.08 ms, or median 0.18 ms, p95 2.33 ms
+with Head and engine pinned to one vCPU (manual `taskset`, not automated). The "< 0.5 ms"
+criterion therefore holds for the median only, and on the P100 only when pinned.
+Engine crash under load: requests in flight on that engine fail; new ones go to the other Head.
+
 ### Model Config (models.json)
 | Model Alias | Mode | GPUs | Status |
 |-------------|------|------|--------|
