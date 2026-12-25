@@ -89,7 +89,7 @@ meta_len      payload_len  payload — raw bytes (streamed)
 ### Head Registration Operations (V2)
 ```
 0x50  HEAD_REGISTER   A Hydra.Head announces itself to Hydra.Core.
-                      Request:  key=<node id>, payload=HeadRegisterPayload (32 bytes)
+                      Request:  key=<node id>, payload=HeadRegisterPayload (32 bytes + optional endpoint)
                       Response: meta={"slot_budget":<N>,"abi_version":<v>}
 0x51  HEAD_HEARTBEAT  Periodic liveness + slot-pressure report from a registered head.
                       Request:  key=<node id>, payload=HeadHeartbeatPayload (34 bytes)
@@ -110,17 +110,17 @@ Payloads are the packed little-endian structs from
 size/offset conformance is asserted in `Tests.Shared/EngineAbiTests.cs`).
 `TraceLen` is 0 for both requests.
 
-#### 0x50 HEAD_REGISTER — request payload (32 bytes, packed)
+#### 0x50 HEAD_REGISTER — request payload (32 bytes fixed + optional endpoint)
 | Offset | Type | Field | Meaning |
 |-------:|------|-------|---------|
-| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 1) |
+| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 2) |
 | 2 | u8 | Flags | Reserved capability flags |
 | 3 | u32 | GpuCount | GPUs managed by this head |
 | 8 | u64 | TotalVramBytes | Aggregate VRAM across the head's GPUs |
 | 16 | u64 | MaxConcurrent | Max concurrent slots — echoed back as `slot_budget` |
 | 24 | u64 | BootId | Head boot epoch; distinguishes restarts of the same node id |
 
-On success the head is recorded as `V2HeadInfo` (engine `llama`, `FreeSlots =
+On success the head is recorded as `V2HeadInfo` (engine `llama-shim`, `FreeSlots =
 MaxConcurrent`, `Healthy = true`, `Host` = TCP peer address) and the response meta is
 `{"slot_budget": <MaxConcurrent>, "abi_version": <AbiVersion>}`.
 
@@ -136,7 +136,7 @@ alive, but nothing is recorded.
 #### 0x51 HEAD_HEARTBEAT — request payload (34 bytes, packed)
 | Offset | Type | Field | Meaning |
 |-------:|------|-------|---------|
-| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 1) |
+| 0 | u16 | AbiVersion | Wire-ABI tag; must equal `HydraV2Abi.AbiVersion` (currently 2) |
 | 2 | u32 | ActiveSlots | Slots currently occupied |
 | 6 | u32 | FreeSlots | Slots currently free — updates the head's registry `FreeSlots` |
 | 10 | u64 | UptimeMs | Head uptime (ms) |
@@ -149,12 +149,43 @@ re-registers. Error cases mirror `HEAD_REGISTER` (empty key, malformed/short pay
 ABI mismatch — all `BadRequest`); with no registry wired, the response is a
 status-only `Ok`.
 
+A Head sends heartbeats only while its engine answers `ENGINE_INFO`. Core stops routing to
+a Head after 20 s without a heartbeat, or at once when an `EXEC_REQUEST` finds the Head or
+its engine unreachable, and resumes on the next heartbeat.
+
 **Connection safety:** both handlers consume exactly `payloadLen` bytes and always
 write exactly one response frame, so a malformed or rejected frame can never desync
 the TCP connection — subsequent requests on the same socket continue to work.
 
 **Metrics:** both ops are recorded under `StoreMetrics` labels `head_register` /
 `head_heartbeat` (`OpsTotal`, `OpDuration`).
+
+### Execution (V2, `0x53 EXEC_REQUEST`)
+Same opcode and response framing on both hops; the request body differs.
+
+| Hop | Key | Payload | Trace |
+|-----|-----|---------|-------|
+| Hydra.Core -> Hydra.Head (UDS or `host:port`) | request id | JSON: `compat`, `tokens`, `block_hashes`, `recompute_from_token`, `max_tokens`, `temperature`, `top_p`, `kv_bytes_through_main` | trace id |
+| Hydra.Head -> llama-shim (UDS) | request id (decimal) | `ExecRequestPayload` (28 bytes), optionally followed by the prompt | the prompt, when it is not in the payload |
+
+`traceLen` is u16, so a prompt over 64 KiB must follow the 28-byte struct in the
+payload. With `DecodeMode` bit 0 set the prompt is little-endian int32 token IDs.
+
+Response: one `Ok` header whose meta reports what the engine did, then a token stream:
+```
+meta   = {"slot_id":<N>,"cached_tokens":<N>}      (llama-shim also sends "prompt_tokens")
+stream = [u32 len][28B TokenEventPayload + raw text bytes] ... [u32 0]
+```
+- `Busy` from a Head means its engine is unreachable and nothing ran, so Core dispatches the
+  request to another Head. Every other failure is returned to the client, not retried.
+- `cached_tokens` is the number of prompt tokens whose KV the engine reused. It is the
+  only evidence of a KV hit; `recompute_from_token` and `route_reason` are the router's
+  expectation from metadata.
+- Text bytes can end inside a UTF-8 character; Hydra.Core reassembles them.
+- Each execution owns one connection. A connection that closes before the zero frame is
+  a failed generation. EXEC is not idempotent and is never retried.
+- llama-shim holds `--slots` sequences but decodes one request at a time; other
+  accepted requests wait on the engine.
 
 ### Agent Operations (retired — Agent merged into Hydra.Core as of PR #203)
 These opcodes were used for Coordinator↔Agent RPC. Since the Agent was merged into

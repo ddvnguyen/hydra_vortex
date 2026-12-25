@@ -9,7 +9,7 @@ scrape_configs:
   # ── Infra: node exporters ──────────────────────────────────────────
   - job_name: node-exporter-ddv-server-00
     static_configs:
-      - targets: ["localhost:9100"]
+      - targets: ["100.127.245.31:9100"]
         labels:
           instance: ddv-server-00
           role: node
@@ -18,9 +18,24 @@ scrape_configs:
   # unit, port 9100) via infra/node-exporter/install-server01.sh.
   - job_name: node-exporter-server-01
     static_configs:
-      - targets: ["100.108.233.103:9100"]
+      - targets: ["10.10.10.1:9100"]
         labels:
           instance: cachyos-server-01
+          role: node
+
+  # Phone servers (Void + runit, no Docker): lightweight node_exporter only.
+  - job_name: node-exporter-flip5-server-03
+    static_configs:
+      - targets: ["100.89.68.62:9100"]
+        labels:
+          instance: flip5-server-03
+          role: node
+
+  - job_name: node-exporter-12s-server-02
+    static_configs:
+      - targets: ["100.103.20.7:9100"]
+        labels:
+          instance: 12s-server-02
           role: node
 
   # ── Infra: blackbox probes ─────────────────────────────────────────
@@ -38,6 +53,10 @@ scrape_configs:
           - https://dsh-z.ddvnguyen.com
           - https://dsh-v.ddvnguyen.com
           - https://multica.ddvnguyen.com
+          - https://approve.ddvnguyen.com
+          - https://komodo.ddvnguyen.com
+          - https://vault.ddvnguyen.com
+          - https://id.ddvnguyen.com
         labels:
           role: probe
     relabel_configs:
@@ -46,7 +65,7 @@ scrape_configs:
       - source_labels: [__param_target]
         target_label: instance
       - target_label: __address__
-        replacement: localhost:9115
+        replacement: blackbox:9115
 
   - job_name: blackbox-https-incus
     metrics_path: /probe
@@ -63,7 +82,7 @@ scrape_configs:
       - source_labels: [__param_target]
         target_label: instance
       - target_label: __address__
-        replacement: localhost:9115
+        replacement: blackbox:9115
 
   # ── Hydra inference targets (all down — separate card for revival) ─
   # These jobs are kept but commented out until hydra services are

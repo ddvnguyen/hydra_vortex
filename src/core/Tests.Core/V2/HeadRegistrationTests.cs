@@ -111,7 +111,7 @@ public sealed class HeadRegistrationTests : IAsyncLifetime
         Assert.NotNull(head);
         Assert.True(head!.Healthy);
         Assert.Equal(4, head.FreeSlots);
-        Assert.Equal("llama", head.Engine);
+        Assert.Equal("llama-shim", head.Engine);
 
         // Re-registering the same id overwrites: the newest budget wins.
         var resp2 = await client.RequestAsync(
