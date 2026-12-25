@@ -60,6 +60,13 @@ public sealed class V2HeadRegistry
         }
     }
 
+    /// <summary>Stop routing to a Head until its next heartbeat.</summary>
+    public void MarkUnavailable(string id)
+    {
+        lock (_gate)
+            if (_heads.TryGetValue(id, out var s)) s.Info = s.Info with { Healthy = false };
+    }
+
     /// <summary>Count a request against a Head until the returned lease is disposed.</summary>
     public IDisposable BeginDispatch(string id)
     {

@@ -156,6 +156,13 @@ public class HydraHeadWorker : IAsyncDisposable
             try
             {
                 await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                // No heartbeat without an engine: Core drops this Head from routing
+                // and takes it back on the first heartbeat after the engine returns.
+                if (_engineAdapter is ITokenTraceAdapter engine && !await engine.ProbeAsync(ct))
+                {
+                    Console.WriteLine("[Head] Engine is not answering; heartbeat skipped");
+                    continue;
+                }
                 var uptime = DateTime.UtcNow - _startTime;
                 var payload = new HeadHeartbeatPayload(
                     AbiVersion: HydraV2Abi.AbiVersion,

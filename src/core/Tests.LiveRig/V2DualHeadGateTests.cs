@@ -49,7 +49,11 @@ public sealed class V2DualHeadGateTests
             {
                 var id = $"w{worker}r{round}";
                 try { await RunConversationAsync(id, codes, clock, samples); }
-                catch (Exception ex) { errors.Add($"{id}: {ex.GetType().Name}: {ex.Message}"); }
+                catch (Exception ex)
+                {
+                    errors.Add($"{id}: {ex.GetType().Name}: {ex.Message}");
+                    await Task.Delay(1000); // a fast-failing rig must not flood the report
+                }
             }
         }));
 

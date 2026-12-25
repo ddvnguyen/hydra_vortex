@@ -55,40 +55,39 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
         // path is reachable"; per-call connections are opened on demand.
         for (int attempt = 0; attempt < 30; attempt++)
         {
-            Socket? probe = null;
-            try
+            if (await ProbeAsync(ct))
             {
-                probe = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                await probe.ConnectAsync(new UnixDomainSocketEndPoint(_shimUdsPath), ct);
-
-                var header = Protocol.CreateRequestHeader(OpCode.EngineInfo, 0, 0, 0);
-                var buf = new byte[Protocol.REQUEST_HEADER_SIZE];
-                Protocol.WriteRequest(buf, header);
-                await SendAllAsync(probe, buf, CancellationToken.None);
-
-                var resp = new byte[Protocol.RESPONSE_HEADER_SIZE];
-                await ReadExactAsync(probe, resp, CancellationToken.None);
-                var rh = Protocol.ReadResponse(resp);
-                if (rh.Status == (byte)StatusCode.Ok)
-                {
-                    _healthy = true;
-                    Console.WriteLine("[LlamaShimAdapter] llama-shim reachable");
-                    return;
-                }
+                _healthy = true;
+                Console.WriteLine("[LlamaShimAdapter] llama-shim reachable");
+                return;
             }
-            catch (SocketException) when (attempt < 29)
-            {
-                // retry
-            }
-            finally
-            {
-                probe?.Dispose();
-            }
-
             await Task.Delay(TimeSpan.FromSeconds(1), ct);
         }
 
         throw new InvalidOperationException($"Cannot connect to llama-shim at {_shimUdsPath}");
+    }
+
+    /// <summary>ENGINE_INFO round trip. The shim answers it outside the engine lock,
+    /// so a long decode does not make a live engine look dead.</summary>
+    public async Task<bool> ProbeAsync(CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            using var probe = await ConnectSocketAsync(timeout.Token);
+            var buf = new byte[Protocol.REQUEST_HEADER_SIZE];
+            Protocol.WriteRequest(buf, Protocol.CreateRequestHeader(OpCode.EngineInfo, 0, 0, 0));
+            await SendAllAsync(probe, buf, timeout.Token);
+            var resp = new byte[Protocol.RESPONSE_HEADER_SIZE];
+            await ReadExactAsync(probe, resp, timeout.Token);
+            return Protocol.ReadResponse(resp).Status == (byte)StatusCode.Ok;
+        }
+        catch (Exception ex) when (ex is SocketException or IOException
+            || (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            return false;
+        }
     }
 
     /// <summary>IEngineAdapter text surface (used by HYDR-8's harness).</summary>
@@ -110,7 +109,7 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
         if (!_healthy)
             throw new InvalidOperationException("Adapter not connected to shim");
 
-        using var socket = await ConnectSocketAsync(ct);
+        using var socket = await ConnectForExecAsync(ct);
         var tokenIndex = 0;
 
         var payload = new byte[HydraV2Abi.ExecRequestSize];
@@ -202,11 +201,20 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
         return ValueTask.CompletedTask;
     }
 
+    private async Task<Socket> ConnectForExecAsync(CancellationToken ct)
+    {
+        try { return await ConnectSocketAsync(ct); }
+        catch (SocketException ex)
+        {
+            throw new EngineUnavailableException($"llama-shim is not reachable: {ex.Message}", ex);
+        }
+    }
+
     private async ValueTask<Socket> ConnectSocketAsync(CancellationToken ct)
     {
         var s = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        await s.ConnectAsync(new UnixDomainSocketEndPoint(_shimUdsPath), ct);
-        return s;
+        try { await s.ConnectAsync(new UnixDomainSocketEndPoint(_shimUdsPath), ct); return s; }
+        catch { s.Dispose(); throw; }
     }
 
     private static async Task SendAllAsync(Socket s, byte[] buf, CancellationToken ct)

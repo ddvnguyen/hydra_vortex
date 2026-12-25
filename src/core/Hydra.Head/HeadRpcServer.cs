@@ -160,7 +160,9 @@ internal sealed class HeadRpcServer : RpcServer
                 client.Close();
                 return;
             }
-            await WriteResponseHeaderAsync(writer, (byte)StatusCode.Error, (uint)Encoding.UTF8.GetByteCount(ex.Message), 0, ct);
+            // Busy = nothing ran here, Core may use another Head.
+            var status = ex is EngineUnavailableException ? StatusCode.Busy : StatusCode.Error;
+            await WriteResponseHeaderAsync(writer, (byte)status, (uint)Encoding.UTF8.GetByteCount(ex.Message), 0, ct);
             await WriteMetaAsync(writer, ex.Message, ct);
         }
     }

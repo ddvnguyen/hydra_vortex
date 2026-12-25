@@ -44,6 +44,7 @@
 #include <vector>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/un.h>
@@ -621,7 +622,12 @@ int main(int argc, char ** argv) {
     }
     fprintf(stderr, "[shim] listening on %s\n", uds_path);
 
+    // Poll with a timeout: signal() restarts a blocked accept(), and SIGTERM may
+    // land on a client thread, so a bare accept() would keep the VRAM until the
+    // next connection arrives.
     while (g_running) {
+        struct pollfd pfd{listen_fd, POLLIN, 0};
+        if (poll(&pfd, 1, 200) <= 0) continue;
         int client_fd = accept(listen_fd, nullptr, nullptr);
         if (client_fd < 0) {
             if (g_running) perror("accept");
@@ -632,6 +638,9 @@ int main(int argc, char ** argv) {
 
     close(listen_fd);
     unlink(uds_path);
+    // Client threads are detached: wait for the running decode to notice
+    // g_running, then keep the lock so a queued request never sees freed state.
+    g_engine_mutex.lock();
     if (g_sampler) llama_sampler_free(g_sampler);
     if (g_ctx) llama_free(g_ctx);
     if (g_model) llama_model_free(g_model);

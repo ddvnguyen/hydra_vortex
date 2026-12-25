@@ -35,6 +35,11 @@ public interface IEngineAdapter : IAsyncDisposable
     bool IsHealthy { get; }
 }
 
+/// <summary>The engine could not be reached, so the request never started and is
+/// safe to run on another Head.</summary>
+public sealed class EngineUnavailableException(string message, Exception? inner = null)
+    : Exception(message, inner);
+
 /// <summary>
 /// Optional capability for adapters (llama-shim) that accept the raw V2 trace
 /// bytes: UTF-8 prompt text OR little-endian int32 prompt token IDs when the
@@ -45,6 +50,9 @@ public interface IEngineAdapter : IAsyncDisposable
 /// </summary>
 public interface ITokenTraceAdapter : IEngineAdapter
 {
+    /// <summary>True when the engine answers right now.</summary>
+    Task<bool> ProbeAsync(CancellationToken ct);
+
     IAsyncEnumerable<EngineToken> ExecuteWithTraceAsync(
         ExecRequestPayload request,
         ReadOnlyMemory<byte> trace,

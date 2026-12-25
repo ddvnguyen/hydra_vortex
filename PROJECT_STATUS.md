@@ -121,6 +121,7 @@ CI note (HYDR-14): the two `MalformedFrame_*DropsConnection` tests asserted `Con
 | KV prefix reuse in `llama-shim` (4 sequence slots, LCP reuse, recurrent-state snapshots) | ✅ Live-verified | `engines/llama-shim/llama_shim.cpp` |
 | Token streaming Core -> Head -> engine, one connection per EXEC | ✅ Live-verified | `V2HeadControl.cs`, `HeadRpcServer.cs`, `LlamaShimAdapter.cs` |
 | In-flight slot accounting, queueing, stale-Head detection | ✅ Unit-tested + live | `V2HeadRegistry.cs`, `V2SchedulerService.cs` |
+| Head with a dead engine leaves routing; unstarted requests move to another Head | ✅ Unit-tested | `HydraHeadWorker.cs`, `V2SchedulerService.cs` |
 | OpenAI response shape and SSE on the V2 edge | ✅ Implemented | `V2SchedulerService.cs` |
 | Head RPC over `host:port` (P100 VM) | ✅ Live-verified | `src/core/Hydra.Head/Program.cs` |
 | V2 mode runs no internal HTTP (no V1 health polling, no debug listener) | ✅ Live-verified | `CoordinatorServiceExtensions.cs`, `Program.cs` |

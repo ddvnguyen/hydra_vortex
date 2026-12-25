@@ -149,6 +149,10 @@ re-registers. Error cases mirror `HEAD_REGISTER` (empty key, malformed/short pay
 ABI mismatch — all `BadRequest`); with no registry wired, the response is a
 status-only `Ok`.
 
+A Head sends heartbeats only while its engine answers `ENGINE_INFO`. Core stops routing to
+a Head after 20 s without a heartbeat, or at once when an `EXEC_REQUEST` finds the Head or
+its engine unreachable, and resumes on the next heartbeat.
+
 **Connection safety:** both handlers consume exactly `payloadLen` bytes and always
 write exactly one response frame, so a malformed or rejected frame can never desync
 the TCP connection — subsequent requests on the same socket continue to work.
@@ -172,6 +176,8 @@ Response: one `Ok` header whose meta reports what the engine did, then a token s
 meta   = {"slot_id":<N>,"cached_tokens":<N>}      (llama-shim also sends "prompt_tokens")
 stream = [u32 len][28B TokenEventPayload + raw text bytes] ... [u32 0]
 ```
+- `Busy` from a Head means its engine is unreachable and nothing ran, so Core dispatches the
+  request to another Head. Every other failure is returned to the client, not retried.
 - `cached_tokens` is the number of prompt tokens whose KV the engine reused. It is the
   only evidence of a KV hit; `recompute_from_token` and `route_reason` are the router's
   expectation from metadata.

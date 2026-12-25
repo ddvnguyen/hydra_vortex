@@ -30,6 +30,11 @@ public sealed record V2ExecResult(
     string? Text,
     int CachedTokens = 0);
 
+/// <summary>The Head or its engine could not be reached. The request never started,
+/// so it is safe to dispatch it to another Head.</summary>
+public sealed class V2HeadUnavailableException(string message, Exception? inner = null)
+    : IOException(message, inner);
+
 /// <summary>
 /// Test seam for the Main ↔ Head control plane. Implementations must never
 /// send KV payloads — only token IDs, hashes and compat metadata.
@@ -75,7 +80,8 @@ public sealed class RpcV2HeadControl : IV2HeadControl
     /// are then pulled from <see cref="V2ExecResult.Stream"/>, one UTF-8 piece
     /// per token. Every execution owns its connection: executions on one Head
     /// run concurrently, and dropping the connection cancels the request.
-    /// EXEC is never retried here because it is not idempotent.
+    /// EXEC is not idempotent, so only <see cref="V2HeadUnavailableException"/>
+    /// (nothing ran) may be dispatched again.
     /// </summary>
     public async Task<V2ExecResult> ExecuteAsync(V2ExecRequest request, CancellationToken ct)
     {
@@ -91,7 +97,12 @@ public sealed class RpcV2HeadControl : IV2HeadControl
             kv_bytes_through_main = 0,
         });
 
-        var socket = await ConnectAsync(request.Head, ct);
+        Socket socket;
+        try { socket = await ConnectAsync(request.Head, ct); }
+        catch (SocketException ex)
+        {
+            throw new V2HeadUnavailableException($"V2 Head {request.Head.Id} is not reachable: {ex.Message}", ex);
+        }
         var stream = new NetworkStream(socket, ownsSocket: true);
         try
         {
@@ -110,6 +121,9 @@ public sealed class RpcV2HeadControl : IV2HeadControl
             var response = Protocol.ReadResponse(hdr);
             var metaBuf = new byte[response.MetaLen];
             await stream.ReadExactlyAsync(metaBuf, ct);
+            if (response.Status == (byte)StatusCode.Busy)
+                throw new V2HeadUnavailableException(
+                    $"V2 Head {request.Head.Id} has no engine: {Encoding.UTF8.GetString(metaBuf)}");
             if (response.Status != (byte)StatusCode.Ok)
                 throw new IOException($"V2 EXEC_REQUEST {request.RequestId} rejected by {request.Head.Id}: " +
                     $"status={response.Status} meta={Encoding.UTF8.GetString(metaBuf)}");

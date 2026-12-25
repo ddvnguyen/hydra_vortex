@@ -65,19 +65,34 @@ public sealed class V2SchedulerService : IWorkerScheduler
         // Zero-drift tokenization: exact GGUF vocab + GGUF-embedded chat template.
         var tokens = _tokenizer.TokenizeChat(messages);
         var hashes = BlockHashChain.Compute(tokens, _template.HashSeed, _template.BlockSize);
-        var (decision, head, lease) = await AcquireHeadAsync(hashes, tokens.Length, ct);
+        RoutingDecision decision;
+        V2HeadInfo head;
+        IDisposable lease;
         V2ExecResult result;
-        try
+        while (true)
         {
-            result = await _control.ExecuteAsync(new V2ExecRequest(
-                traceId, traceId, head, decision.Compat, tokens, hashes,
-                decision.RecomputeFromToken, maxTokens,
-                ReadFloat(request, "temperature", 0.7f), ReadFloat(request, "top_p", 0.9f)), ct);
-        }
-        catch
-        {
-            lease.Dispose();
-            throw;
+            (decision, head, lease) = await AcquireHeadAsync(hashes, tokens.Length, ct);
+            try
+            {
+                result = await _control.ExecuteAsync(new V2ExecRequest(
+                    traceId, traceId, head, decision.Compat, tokens, hashes,
+                    decision.RecomputeFromToken, maxTokens,
+                    ReadFloat(request, "temperature", 0.7f), ReadFloat(request, "top_p", 0.9f)), ct);
+                break;
+            }
+            catch (V2HeadUnavailableException ex)
+            {
+                // Nothing ran. Routing throws once no healthy Head is left.
+                _heads.MarkUnavailable(head.Id);
+                lease.Dispose();
+                _log.Warning("v2_head_unavailable Trace={Trace} Head={Head} Error={Error}",
+                    traceId, head.Id, ex.Message);
+            }
+            catch
+            {
+                lease.Dispose();
+                throw;
+            }
         }
 
         // Only metadata is recorded in Main; the KV stays resident on the Head.
