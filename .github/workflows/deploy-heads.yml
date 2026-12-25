@@ -162,6 +162,11 @@ jobs:
         with:
           submodules: true
 
+      # GHA concurrency only serializes GHA jobs; Komodo Actions take the
+      # same host flock /mnt/workspace/hydra-live-rig.lock (correction #6).
+      - name: Acquire host hydra-live-rig lock
+        run: bash scripts/ci/hydra-live-rig-lock.sh acquire
+
       - name: Select profile
         run: bash scripts/set-profile.sh moe
 
@@ -535,6 +540,10 @@ jobs:
 
           [ "$FAIL" -ne 0 ] && exit 1
           echo "All deployed heads verified — digests match pinned config"
+
+      - name: Release host hydra-live-rig lock
+        if: always()
+        run: bash scripts/ci/hydra-live-rig-lock.sh release
 
       - name: Write summary
         if: always()

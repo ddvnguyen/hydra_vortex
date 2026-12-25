@@ -295,6 +295,11 @@ jobs:
         with:
           submodules: true
 
+      # GHA concurrency only serializes GHA jobs; Komodo Actions take the
+      # same host flock /mnt/workspace/hydra-live-rig.lock (correction #6).
+      - name: Acquire host hydra-live-rig lock
+        run: bash scripts/ci/hydra-live-rig-lock.sh acquire
+
       - name: Select profile (.env)
         run: bash scripts/set-profile.sh moe
 
@@ -493,3 +498,7 @@ jobs:
           **RTX 3060**: hydra-head container on :9701
           **P100**: hydra-head systemd service on 192.168.122.21:9700
           SUMMARY
+
+      - name: Release host hydra-live-rig lock
+        if: always()
+        run: bash scripts/ci/hydra-live-rig-lock.sh release
