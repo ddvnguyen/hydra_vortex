@@ -17,6 +17,34 @@ public static class HydraLogging
         Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT")
         ?? "http://localhost:4318";
 
+    private static bool V2Enabled =>
+        string.Equals(Environment.GetEnvironmentVariable("HYDRA_V2_ENABLED"), "true", StringComparison.OrdinalIgnoreCase);
+
+    private static bool OtelEndpointExplicit =>
+        !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"));
+
+    private static bool OtelSdkDisabledExplicitFalse =>
+        string.Equals(Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED"), "false", StringComparison.OrdinalIgnoreCase);
+
+    private static bool OtelSdkDisabledExplicitTrue =>
+        string.Equals(Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED"), "true", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>Whether the OTLP/HTTP sink should be attached.</summary>
+    public static bool OtlpSinkEnabled
+    {
+        get
+        {
+            if (V2Enabled)
+            {
+                // V2 mode: zero HTTP by default. Opt in via explicit endpoint
+                // or OTEL_SDK_DISABLED=false.
+                return OtelEndpointExplicit || OtelSdkDisabledExplicitFalse;
+            }
+            // V1 mode: on unless explicitly disabled.
+            return !OtelSdkDisabledExplicitTrue;
+        }
+    }
+
     private static string ServiceName =>
         Environment.GetEnvironmentVariable("OTEL_SERVICE_NAME")
         ?? "hydra";
@@ -84,7 +112,7 @@ public static class HydraLogging
 
         // Standard OTel kill switch: the sink pushes over HTTP, which a V2
         // deployment with no internal HTTP must be able to turn off.
-        if (!string.Equals(Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED"), "true", StringComparison.OrdinalIgnoreCase))
+        if (OtlpSinkEnabled)
             cfg = cfg.WriteTo.OpenTelemetry(opts =>
             {
                 opts.Endpoint = OtelEndpoint;

@@ -143,15 +143,32 @@ alive, but nothing is recorded.
 | 18 | u64 | LastEvictTsMs | Epoch ms of the last slot eviction |
 | 26 | u64 | QueueDepth | Current request queue depth |
 
-Success response is status-only (`Ok`). `V2HeadRegistry.Heartbeat` is a no-op for an
-unknown id: a head whose `HEAD_REGISTER` frame was lost stays invisible until it
-re-registers. Error cases mirror `HEAD_REGISTER` (empty key, malformed/short payload,
+Success response is status-only (`Ok`) when the id is known. When `V2HeadRegistry.Heartbeat`
+returns `false` (unknown id — Core restarted or dropped the registration), the Store
+server responds with `NotFound` so the Head can cleanly reconnect and re-register.
+Error cases mirror `HEAD_REGISTER` (empty key, malformed/short payload,
 ABI mismatch — all `BadRequest`); with no registry wired, the response is a
 status-only `Ok`.
 
 A Head sends heartbeats only while its engine answers `ENGINE_INFO`. Core stops routing to
 a Head after 20 s without a heartbeat, or at once when an `EXEC_REQUEST` finds the Head or
 its engine unreachable, and resumes on the next heartbeat.
+
+### 0x56 SLOT_EVICT — request payload (17 bytes)
+`OpCode.SlotEvict` (0x56) clears one cache slot's KV state in the target engine
+and invalidates stale prefix bindings in `PrefixDirectory`.
+
+| Offset | Type | Field | Meaning |
+|-------:|------|-------|---------|
+| 0 | u64 | SlotId | Slot to evict |
+| 8 | u64 | RequestId | Originating request (0 if none) |
+| 16 | u8 | Reason | Eviction reason code |
+
+Response: status-only `Ok` on success; `BadRequest` if `SlotId` is out of range.
+The shim acquires the engine mutex, calls `llama_memory_seq_rm(memory, slot, -1, -1)`
+and clears the slot's token vector and recurrent checkpoints. Core's
+`V2SchedulerService.EvictSlot(headId, slotId)` marks the slot's `PrefixEntry`
+rows as tombstones so the affinity router recomputes the suffix.
 
 **Connection safety:** both handlers consume exactly `payloadLen` bytes and always
 write exactly one response frame, so a malformed or rejected frame can never desync

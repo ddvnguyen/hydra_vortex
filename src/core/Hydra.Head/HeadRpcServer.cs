@@ -50,6 +50,7 @@ internal sealed class HeadRpcServer : RpcServer
                         throw new InvalidDataException($"SLOT_EVICT payload {payload.Length} != {HydraV2Abi.SlotEvictSize}");
                     var ev = HydraV2Codec.ReadSlotEvict(payload);
                     Console.WriteLine($"[HeadRpc] SLOT_EVICT slot={ev.SlotId} request={ev.RequestId} reason={ev.Reason}");
+                    await _worker.EvictSlotViaAdapterAsync((int)ev.SlotId, ct);
                     await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, 0, 0, ct);
                     return;
                 }
@@ -137,7 +138,7 @@ internal sealed class HeadRpcServer : RpcServer
         {
             await foreach (var token in _worker.ExecuteViaAdapterAsync(requestId, exec, trace, async info =>
             {
-                var meta = JsonSerializer.Serialize(new { slot_id = info.SlotId, cached_tokens = info.CachedTokens });
+                var meta = JsonSerializer.Serialize(new { slot_id = info.SlotId, cached_tokens = info.CachedTokens, evicted_slot = info.EvictedSlot });
                 accepted = true;
                 await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, (uint)Encoding.UTF8.GetByteCount(meta), 0, ct);
                 await WriteMetaAsync(writer, meta, ct);

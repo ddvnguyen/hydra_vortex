@@ -269,7 +269,7 @@ public sealed class HeadRegistrationTests : IAsyncLifetime
             OpCode.HeadHeartbeat, "head-ghost", HeartbeatPayload(),
             "trace-hb-ghost", CancellationToken.None);
 
-        Assert.Equal((byte)StatusCode.Ok, hb.Status);
+        Assert.Equal((byte)StatusCode.NotFound, hb.Status);
         Assert.Empty(_registry.Snapshot());
     }
 
@@ -295,10 +295,12 @@ public sealed class HeadRegistrationTests : IAsyncLifetime
             "trace-hb-abi", CancellationToken.None);
         Assert.Equal((byte)StatusCode.BadRequest, abiMismatch.Status);
 
-        // Still in sync: a valid heartbeat after three rejections succeeds.
+        // Still in sync: a valid heartbeat after three rejections is processed
+        // (NotFound because "head-x" never registered, but the connection stays
+        // synced).
         var ok = await client.RequestAsync(
             OpCode.HeadHeartbeat, "head-x", HeartbeatPayload(),
             "trace-hb-ok", CancellationToken.None);
-        Assert.Equal((byte)StatusCode.Ok, ok.Status);
+        Assert.Equal((byte)StatusCode.NotFound, ok.Status);
     }
 }

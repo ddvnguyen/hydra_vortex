@@ -1,0 +1,17 @@
+[Unit]
+Description=Hydra V2 Head (engine adapter) instance %i
+After=network.target hydra-core-v2.service
+
+[Service]
+Type=simple
+Environment=HYDRA_V2_ENABLED=true
+# Instance name encodes head id; example: hydra-head-v2@rtx3060.service
+ExecStart=/usr/bin/taskset -c 4-7 /opt/hydra/bin/Hydra.Head localhost 9000 /tmp/llama-shim-%i.sock /tmp/hydra-head-%i.sock --slots 8
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hydra-head-v2-%i
+
+[Install]
+WantedBy=default.target

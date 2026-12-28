@@ -28,7 +28,8 @@ public sealed record V2ExecResult(
     long KvBytesThroughMain,
     IAsyncEnumerable<byte[]>? Stream,
     string? Text,
-    int CachedTokens = 0);
+    int CachedTokens = 0,
+    int EvictedSlot = -1);
 
 /// <summary>The Head or its engine could not be reached. The request never started,
 /// so it is safe to dispatch it to another Head.</summary>
@@ -129,10 +130,13 @@ public sealed class RpcV2HeadControl : IV2HeadControl
                     $"status={response.Status} meta={Encoding.UTF8.GetString(metaBuf)}");
 
             using var meta = JsonDocument.Parse(metaBuf);
+            var evicted = meta.RootElement.TryGetProperty("evicted_slot", out var es) && es.ValueKind == JsonValueKind.Number
+                ? es.GetInt32() : -1;
             return new V2ExecResult(
                 meta.RootElement.GetProperty("slot_id").GetInt32(), 0,
                 ReadTokensAsync(stream, ct), null,
-                meta.RootElement.GetProperty("cached_tokens").GetInt32());
+                meta.RootElement.GetProperty("cached_tokens").GetInt32(),
+                evicted);
         }
         catch
         {

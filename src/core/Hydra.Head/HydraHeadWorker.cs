@@ -22,13 +22,16 @@ public class HydraHeadWorker : IAsyncDisposable
     private readonly CancellationTokenSource _stopCts = new();
     private readonly long _bootId;
     private readonly DateTime _startTime;
-    private const int MaxConcurrentSlots = 4;
+    private int _maxConcurrentSlots = 4;
+    private readonly bool _slotsExplicit;
     private readonly long _totalVramBytes;
     private int _activeSlots;
 
     public HydraHeadWorker(string coreHost, int corePort, string engineUdsPath, string headRpcUdsPath,
-        long totalVramBytes = 12L * 1024 * 1024 * 1024, string? headId = null)
+        long totalVramBytes = 12L * 1024 * 1024 * 1024, string? headId = null, int? maxConcurrentSlots = null)
     {
+        _slotsExplicit = maxConcurrentSlots.HasValue;
+        if (maxConcurrentSlots.HasValue) _maxConcurrentSlots = Math.Max(1, maxConcurrentSlots.Value);
         _headId = string.IsNullOrWhiteSpace(headId) ? Environment.MachineName : headId;
         _coreHost = coreHost;
         _corePort = corePort;
@@ -94,7 +97,7 @@ public class HydraHeadWorker : IAsyncDisposable
             Flags: 0,
             GpuCount: 1,
             TotalVramBytes: (ulong)_totalVramBytes,
-            MaxConcurrent: MaxConcurrentSlots,
+            MaxConcurrent: (ushort)_maxConcurrentSlots,
             BootId: (ulong)_bootId,
             Endpoint: _headRpcUdsPath);
 
@@ -145,7 +148,39 @@ public class HydraHeadWorker : IAsyncDisposable
         Console.WriteLine($"[Head] Initializing engine adapter for {_engineUdsPath}");
         _engineAdapter = new LlamaShimAdapter(_engineUdsPath);
         await _engineAdapter.StartAsync(ct);
+        if (!_slotsExplicit && _engineAdapter is IEngineAdapter adapter)
+        {
+            var slots = await adapter.GetSlotsAsync(ct);
+            _maxConcurrentSlots = Math.Max(1, slots);
+            Console.WriteLine($"[Head] Adopted engine slot count: {_maxConcurrentSlots}");
+        }
         Console.WriteLine("[Head] Engine adapter initialized");
+    }
+
+    private async Task ReconnectAndRegisterAsync(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested) return;
+        while (!ct.IsCancellationRequested)
+        {
+            try
+            {
+                try { if (_coreClient != null) await _coreClient.DisposeAsync(); } catch { }
+                _coreClient = new RpcClient(_coreHost, _corePort);
+                await ConnectToCoreAsync(ct);
+                await RegisterWithCoreAsync(ct);
+                Console.WriteLine("[Head] Reconnected and re-registered with Hydra.Core");
+                return;
+            }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Head] Reconnect attempt failed: {ex.Message}; retrying with backoff");
+                try { await Task.Delay(TimeSpan.FromSeconds(2), ct); } catch (OperationCanceledException) { return; }
+            }
+        }
     }
 
     private async Task HeartbeatLoopAsync(CancellationToken ct)
@@ -167,17 +202,26 @@ public class HydraHeadWorker : IAsyncDisposable
                 var payload = new HeadHeartbeatPayload(
                     AbiVersion: HydraV2Abi.AbiVersion,
                     ActiveSlots: (ushort)_activeSlots,
-                    FreeSlots: (ushort)Math.Max(0, MaxConcurrentSlots - _activeSlots),
+                    FreeSlots: (ushort)Math.Max(0, _maxConcurrentSlots - _activeSlots),
                     UptimeMs: (ulong)uptime.TotalMilliseconds,
                     LastEvictTsMs: 0,
                     QueueDepth: 0);
                 var payloadBytes = new byte[HydraV2Abi.HeadHeartbeatSize];
                 HydraV2Codec.WriteHeadHeartbeat(payloadBytes, payload);
-                await _coreClient!.RequestAsync(OpCode.HeadHeartbeat, _headId,
+                var response = await _coreClient!.RequestAsync(OpCode.HeadHeartbeat, _headId,
                     payloadBytes, traceId: "", ct);
+                if ((StatusCode)response.Status == StatusCode.NotFound)
+                {
+                    Console.WriteLine("[Head] Core reports unknown head (Core restarted); reconnecting");
+                    await ReconnectAndRegisterAsync(ct);
+                }
             }
             catch (OperationCanceledException) { break; }
-            catch (Exception ex) { Console.WriteLine($"[Head] Heartbeat failed: {ex.Message}"); }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[Head] Heartbeat failed: {ex.Message}; reconnecting");
+                await ReconnectAndRegisterAsync(ct);
+            }
         }
         Console.WriteLine("[Head] Heartbeat loop stopped");
     }
@@ -222,6 +266,13 @@ public class HydraHeadWorker : IAsyncDisposable
     {
         var adapter = _engineAdapter ?? throw new InvalidOperationException("Engine adapter not initialized");
         return adapter.AbortAsync(requestId, reason, ct);
+    }
+
+    internal Task EvictSlotViaAdapterAsync(int slotId, CancellationToken ct)
+    {
+        if (_engineAdapter is IEngineAdapter adapter)
+            return adapter.EvictSlotAsync(slotId, ct);
+        return Task.CompletedTask;
     }
 
     public async ValueTask DisposeAsync()
