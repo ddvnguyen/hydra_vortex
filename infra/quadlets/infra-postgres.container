@@ -20,6 +20,11 @@ Notify=healthy
 
 [Service]
 Restart=on-failure
+# M-1266: crash recovery fsyncs the whole data dir before ready; the 90s default
+# killed it mid-recovery and looped forever.
+TimeoutStartSec=600
+TimeoutStopSec=300
+RestartSec=30
 
 [Install]
 WantedBy=default.target
