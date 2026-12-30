@@ -64,6 +64,12 @@ compactor in `infra/loki/loki-config.yml`.
 outage cannot be reported by this stack; an external dead-man's-switch is left
 as a follow-up (out of scope for M-1289).
 
+**Webhook relay (M-1289):** `infra-webhook` reads `MULTICA_ALERT_WEBHOOK_URL` from
+`/opt/obs-stack/.env` (mode `600`, never committed) and posts firing/resolved payloads
+over the internal Incus bridge (`http://10.10.10.21:8080/api/webhooks/autopilots/<token>`)
+to the `ctrl-obs infra alert relay` Multica autopilot (`0fd287b8-be97-42c3-8835-ecea19e81987`),
+which relays summaries into the Infrastructure Thread (`M-1237`).
+
 **LAN promtail cutover (gated on M-1267 §7):** flip5-server-03 and mi12s-server-02
 promtail configs still push over the tailnet until the server-01 inbound LAN TCP
 drop is cleared; tailnet push remains working. Track the blocker on M-1267 §7.

@@ -7,9 +7,9 @@ contactPoints:
       - uid: infra-webhook-receiver
         type: webhook
         settings:
-          # Replace with the Multica autopilot webhook URL for the
-          # Infrastructure Workspace Thread / rolling alert card.
-          # (Autopilot creation requires workspace admin permission.)
-          url: "REPLACE_WITH_MULTICA_AUTOPILOT_WEBHOOK_URL"
+          # Injected from host-only .env (mode 600); never commit the token URL.
+          # Targets the Multica autopilot webhook relay over the internal bridge
+          # (http://10.10.10.21:8080/api/webhooks/autopilots/<token>).
+          url: "${MULTICA_ALERT_WEBHOOK_URL}"
           httpMethod: POST
         disableResolveMessage: false
