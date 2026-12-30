@@ -31,11 +31,11 @@ scrape_configs:
           instance: flip5-server-03
           role: node
 
-  - job_name: node-exporter-12s-server-02
+  - job_name: node-exporter-mi12s-server-02
     static_configs:
       - targets: ["100.103.20.7:9100"]
         labels:
-          instance: 12s-server-02
+          instance: mi12s-server-02
           role: node
 
   # ── Infra: blackbox probes ─────────────────────────────────────────
