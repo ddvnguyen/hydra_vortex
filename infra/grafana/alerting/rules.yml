@@ -1,0 +1,172 @@
+apiVersion: 1
+
+groups:
+  - orgId: 1
+    name: infra
+    folder: Infra
+    interval: 1m
+    rules:
+      - uid: infra-node-down
+        title: NodeDown
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: Prometheus
+            model:
+              expr: up{role="node"} == 0
+              instant: true
+              refId: A
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Node {{ $labels.instance }} is down"
+        noDataState: OK
+        execErrState: Error
+
+      - uid: infra-disk-space-low
+        title: DiskSpaceLow
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: Prometheus
+            model:
+              expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.*|overlay|squashfs|nsfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.*|overlay|squashfs|nsfs"}) < 0.15
+              instant: true
+              refId: A
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Disk space low on {{ $labels.instance }} {{ $labels.mountpoint }}"
+        noDataState: OK
+        execErrState: Error
+
+      - uid: infra-probe-failed
+        title: ProbeFailed
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: Prometheus
+            model:
+              expr: probe_success == 0
+              instant: true
+              refId: A
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Blackbox probe failed for {{ $labels.instance }}"
+        noDataState: OK
+        execErrState: Error
+
+      - uid: infra-high-cpu-load
+        title: HighCpuLoad
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: Prometheus
+            model:
+              expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 90
+              instant: true
+              refId: A
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "High CPU load on {{ $labels.instance }}"
+        noDataState: OK
+        execErrState: Error
+
+      - uid: infra-high-memory-pressure
+        title: HighMemoryPressure
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: Prometheus
+            model:
+              expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) > 0.90
+              instant: true
+              refId: A
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "High memory pressure on {{ $labels.instance }}"
+        noDataState: OK
+        execErrState: Error
+
+      - uid: infra-phone-thermal-warn
+        title: PhoneThermalWarn
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: Prometheus
+            model:
+              expr: node_hwmon_temp_celsius{instance=~"mi12s-server-02|flip5-server-03"} > 50
+              instant: true
+              refId: A
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Phone thermal warning on {{ $labels.instance }}"
+        noDataState: OK
+        execErrState: Error
+
+      - uid: infra-phone-thermal-critical
+        title: PhoneThermalCritical
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: Prometheus
+            model:
+              expr: node_hwmon_temp_celsius{instance=~"mi12s-server-02|flip5-server-03"} > 55
+              instant: true
+              refId: A
+        for: 1m
+        labels: { severity: critical }
+        annotations:
+          summary: "Phone thermal critical on {{ $labels.instance }}"
+        noDataState: OK
+        execErrState: Error
+
+  - orgId: 1
+    name: infra-loki
+    folder: Infra
+    interval: 1m
+    rules:
+      - uid: infra-restart-loop
+        title: ContainerRestartLoop
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: loki
+            model:
+              expr: sum(count_over_time({job=~".+"} |= "Start request repeated too quickly" [5m])) > 0 or sum(count_over_time({job=~".+"} |= "unit failed" [5m])) > 0 or sum(count_over_time({job=~".+"} |= "OOM" [5m])) > 0 or sum(count_over_time({job=~".+"} |= "killed" [5m])) > 0
+              refId: A
+        for: 2m
+        labels: { severity: warning }
+        annotations:
+          summary: "Systemd/container restart loop or OOM detected"
+        noDataState: OK
+        execErrState: Error
+
+      - uid: infra-daemon-offline
+        title: DaemonRuntimeOffline
+        condition: A
+        data:
+          - refId: A
+            relativeTimeRange: { from: 300, to: 0 }
+            datasourceUid: loki
+            model:
+              expr: sum(count_over_time({job=~".+"} |= "runtime offline" [5m])) > 0
+              refId: A
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "Daemon/runtime offline detected in logs"
+        noDataState: OK
+        execErrState: Error

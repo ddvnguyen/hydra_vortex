@@ -53,6 +53,21 @@ Promtail to scrape.
 ## Alerts
 Prometheus alerting rules in `infra/prometheus/alerts.yml` — covers service down, high latency, GPU memory/temp, migration issues.
 
+### ctrl-obs alerting (M-1289)
+Grafana Unified Alerting is provisioned from `infra/grafana/alerting/` (rules,
+contact points, notification policies) with zero extra container. Prometheus rules
+live in `infra/prometheus/alerts.yml` (`DiskSpaceLow` threshold `< 0.15` = 85%
+used). Loki retention is bounded to 14d (`retention_period: 336h`) via the
+compactor in `infra/loki/loki-config.yml`.
+
+**SPOF note:** alerts are hosted on `ctrl-obs` (server-01). A total server-01
+outage cannot be reported by this stack; an external dead-man's-switch is left
+as a follow-up (out of scope for M-1289).
+
+**LAN promtail cutover (gated on M-1267 §7):** flip5-server-03 and mi12s-server-02
+promtail configs still push over the tailnet until the server-01 inbound LAN TCP
+drop is cleared; tailnet push remains working. Track the blocker on M-1267 §7.
+
 ## Dashboard panels
 1. Service Metrics: request rate, sessions, store ops, bytes, cache hit rate, migrations
 2. KV Save/Restore Performance: save/restore p50/p95 duration

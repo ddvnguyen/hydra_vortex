@@ -1,0 +1,15 @@
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: infra-webhook
+    receivers:
+      - uid: infra-webhook-receiver
+        type: webhook
+        settings:
+          # Replace with the Multica autopilot webhook URL for the
+          # Infrastructure Workspace Thread / rolling alert card.
+          # (Autopilot creation requires workspace admin permission.)
+          url: "REPLACE_WITH_MULTICA_AUTOPILOT_WEBHOOK_URL"
+          httpMethod: POST
+        disableResolveMessage: false

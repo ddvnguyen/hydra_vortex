@@ -1,5 +1,5 @@
 groups:
-  # ── Infra alerts (M-1003) ──────────────────────────────────────────
+  # ── Infra alerts (M-1003 / M-1289) ────────────────────────────────
   - name: infra
     interval: 30s
     rules:
@@ -13,13 +13,13 @@ groups:
           description: "node_exporter on {{ $labels.instance }} has been unreachable for 1 minute"
 
       - alert: DiskSpaceLow
-        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.*|overlay|squashfs|nsfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.*|overlay|squashfs|nsfs"}) < 0.10
+        expr: (node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.*|overlay|squashfs|nsfs"} / node_filesystem_size_bytes{fstype!~"tmpfs|fuse.*|overlay|squashfs|nsfs"}) < 0.15
         for: 5m
         labels:
           severity: warning
         annotations:
           summary: "Disk space low on {{ $labels.instance }} {{ $labels.mountpoint }}"
-          description: "Less than 10% free on {{ $labels.instance }}:{{ $labels.mountpoint }} ({{ $value | humanizePercentage }} free)"
+          description: "Less than 15% free on {{ $labels.instance }}:{{ $labels.mountpoint }} ({{ $value | humanizePercentage }} free)"
 
       - alert: ProbeFailed
         expr: probe_success == 0
@@ -47,6 +47,26 @@ groups:
         annotations:
           summary: "High memory pressure on {{ $labels.instance }}"
           description: "Memory usage above 90% for 5 minutes on {{ $labels.instance }}"
+
+      # Phone thermal (Owner decision 01a29eba): warn >50C, critical >55C
+      # where hwmon/thermal metrics exist (mi12s-server-02 / flip5-server-03).
+      - alert: PhoneThermalWarn
+        expr: node_hwmon_temp_celsius{instance=~"mi12s-server-02|flip5-server-03"} > 50
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Phone thermal warning on {{ $labels.instance }} ({{ $labels.chip }})"
+          description: "Temperature above 50C on {{ $labels.instance }}"
+
+      - alert: PhoneThermalCritical
+        expr: node_hwmon_temp_celsius{instance=~"mi12s-server-02|flip5-server-03"} > 55
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Phone thermal critical on {{ $labels.instance }} ({{ $labels.chip }})"
+          description: "Temperature above 55C on {{ $labels.instance }}"
 
   # ── Hydra alerts (disabled — hydra targets are down, separate card) ─
   # - name: hydra
