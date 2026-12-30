@@ -67,6 +67,7 @@ services:
       - ./grafana/dashboards/hydra-coordinator.json:/var/lib/grafana/dashboards/hydra-coordinator.json:ro
       - ./grafana/dashboards/hydra-timeline-bars.json:/var/lib/grafana/dashboards/hydra-timeline-bars.json:ro
       - ./grafana/dashboards/hydra-request-detail.json:/var/lib/grafana/dashboards/hydra-request-detail.json:ro
+      - ./grafana/alerting:/etc/grafana/provisioning/alerting:ro
       - grafana-data:/var/lib/grafana
     environment:
       - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/hydra-dashboard.json

@@ -34,6 +34,9 @@ limits_config:
   max_line_size: 1048576   # 1 MiB; was default 256 KiB; #324 dropped prefill lines
   max_cache_freshness_per_query: 10m
 
+  # 14-day retention (M-1289)
+  retention_period: 336h
+
   # OTLP receiver label promotion. By default, Loki's OTLP
   # receiver only auto-promotes a fixed allowlist of resource
   # attributes to stream labels (service.name, service.namespace,
@@ -55,3 +58,11 @@ limits_config:
   # default) auto-creates a `detected_level` stream label from
   # the log line; we don't need to promote our `level` attribute
   # separately.
+
+compactor:
+  working_directory: /loki/compactor
+  compaction_interval: 10m
+  retention_enabled: true
+  retention_delete_delay: 2h
+  retention_delete_worker_count: 150
+  delete_request_store: filesystem
