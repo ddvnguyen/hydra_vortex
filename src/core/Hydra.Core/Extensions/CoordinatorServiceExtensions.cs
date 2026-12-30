@@ -93,7 +93,10 @@ public static class CoordinatorServiceExtensions
 			var log = Serilog.Log.ForContext("component", "health");
 			return new HealthMonitorService(cfg, cfg.Workers, tracker, httpFactory, log);
 		});
-        services.AddHostedService(sp => (HealthMonitorService)sp.GetRequiredService<IHealthMonitorService>());
+        // V2 Heads report liveness over the binary RPC; polling V1 workers would
+        // open the internal HTTP connections V2 exists to remove.
+        if (!config.V2Enabled)
+            services.AddHostedService(sp => (HealthMonitorService)sp.GetRequiredService<IHealthMonitorService>());
 
         // Session eviction background loop (Gap 5)
         services.AddSingleton<SessionEvictionService>(sp =>
@@ -105,7 +108,8 @@ public static class CoordinatorServiceExtensions
             var log = Serilog.Log.ForContext("component", "eviction");
             return new SessionEvictionService(cfg, ledger, tracker, scheduler, log);
         });
-        services.AddHostedService(sp => sp.GetRequiredService<SessionEvictionService>());
+        if (!config.V2Enabled)
+            services.AddHostedService(sp => sp.GetRequiredService<SessionEvictionService>());
 
         // Two-tier chunk cache (M3-P1 #332). L1 = tmpfs byte-LRU; L2 = PG
         // chunk_data_l2 age-LRU. Falls back to L1-only if the L2 backend

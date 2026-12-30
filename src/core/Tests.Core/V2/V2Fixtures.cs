@@ -25,10 +25,13 @@ internal sealed class FakeHeadControl : IV2HeadControl
     public string Text { get; set; } = "ok";
     public IAsyncEnumerable<byte[]>? Stream { get; set; }
     public List<V2ExecRequest> Requests { get; } = new();
+    public HashSet<string> DownHeads { get; } = new();
 
     public Task<V2ExecResult> ExecuteAsync(V2ExecRequest request, CancellationToken ct)
     {
         Requests.Add(request);
+        if (DownHeads.Contains(request.Head.Id))
+            throw new V2HeadUnavailableException($"{request.Head.Id} is down");
         return Task.FromResult(new V2ExecResult(SlotId, 0, Stream, Text));
     }
 

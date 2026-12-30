@@ -2,8 +2,12 @@ using Hydra.Shared.V2;
 
 namespace Hydra.Head;
 
-/// <summary>One decoded step from an engine: the V2 token event plus its UTF-8 text piece.</summary>
-public readonly record struct EngineToken(TokenEventPayload Event, string Text);
+/// <summary>One decoded step from an engine: the V2 token event plus its raw text bytes
+/// (a token can hold part of a UTF-8 character).</summary>
+public readonly record struct EngineToken(TokenEventPayload Event, ReadOnlyMemory<byte> Text);
+
+/// <summary>What the engine decided when it accepted a request.</summary>
+public readonly record struct EngineExecInfo(int SlotId, int CachedTokens);
 
 /// <summary>
 /// Engine adapter boundary for Hydra.Head workers.
@@ -31,6 +35,11 @@ public interface IEngineAdapter : IAsyncDisposable
     bool IsHealthy { get; }
 }
 
+/// <summary>The engine could not be reached, so the request never started and is
+/// safe to run on another Head.</summary>
+public sealed class EngineUnavailableException(string message, Exception? inner = null)
+    : Exception(message, inner);
+
 /// <summary>
 /// Optional capability for adapters (llama-shim) that accept the raw V2 trace
 /// bytes: UTF-8 prompt text OR little-endian int32 prompt token IDs when the
@@ -41,10 +50,14 @@ public interface IEngineAdapter : IAsyncDisposable
 /// </summary>
 public interface ITokenTraceAdapter : IEngineAdapter
 {
+    /// <summary>True when the engine answers right now.</summary>
+    Task<bool> ProbeAsync(CancellationToken ct);
+
     IAsyncEnumerable<EngineToken> ExecuteWithTraceAsync(
         ExecRequestPayload request,
         ReadOnlyMemory<byte> trace,
-        CancellationToken ct);
+        CancellationToken ct,
+        Func<EngineExecInfo, Task>? onAccepted = null);
 }
 
 // ── POC1-3 (HYDR-8) convenience surface ───────────────────────────────────────

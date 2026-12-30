@@ -16,9 +16,10 @@ public sealed class PrefixDirectory
 {
     private readonly object _gate = new();
     private readonly Dictionary<(string Compat, ulong Hash), List<PrefixEntry>> _index = new();
+    private readonly Dictionary<(string HeadId, int SlotId), (string Compat, ulong Hash)[]> _slotKeys = new();
     private readonly int _maxEntriesPerBlock;
 
-    public PrefixDirectory(int maxEntriesPerBlock = 4)
+    public PrefixDirectory(int maxEntriesPerBlock = 16)
     {
         if (maxEntriesPerBlock < 1) throw new ArgumentOutOfRangeException(nameof(maxEntriesPerBlock));
         _maxEntriesPerBlock = maxEntriesPerBlock;
@@ -45,6 +46,27 @@ public sealed class PrefixDirectory
             list.Sort((a, b) => b.TimestampMs.CompareTo(a.TimestampMs));
             if (list.Count > _maxEntriesPerBlock)
                 list.RemoveRange(_maxEntriesPerBlock, list.Count - _maxEntriesPerBlock);
+        }
+    }
+
+    /// <summary>
+    /// A Head slot holds exactly one sequence, so a new prompt on it replaces
+    /// everything recorded for that slot. Keeps the directory bounded by the
+    /// number of live slots and stops it claiming blocks the Head overwrote.
+    /// </summary>
+    public void BindSlot(CompatTuple compat, IReadOnlyList<ulong> blockHashes, string headId, int slotId, long timestampMs)
+    {
+        lock (_gate)
+        {
+            if (_slotKeys.Remove((headId, slotId), out var old))
+                foreach (var key in old)
+                    if (_index.TryGetValue(key, out var list))
+                    {
+                        list.RemoveAll(e => e.HeadId == headId && e.SlotId == slotId);
+                        if (list.Count == 0) _index.Remove(key);
+                    }
+            foreach (var hash in blockHashes) Record(compat, hash, headId, slotId, timestampMs);
+            _slotKeys[(headId, slotId)] = blockHashes.Select(h => (compat.Key, h)).ToArray();
         }
     }
 
@@ -92,6 +114,6 @@ public sealed class PrefixDirectory
 
     public void Clear()
     {
-        lock (_gate) _index.Clear();
+        lock (_gate) { _index.Clear(); _slotKeys.Clear(); }
     }
 }

@@ -71,7 +71,9 @@ public sealed class V2SchedulerServiceTests
         var chunks = new List<string>();
         await foreach (var chunk in stream)
             chunks.Add(Encoding.UTF8.GetString(chunk));
-        Assert.Equal(new[] { "ok" }, chunks);
+        Assert.All(chunks, c => Assert.StartsWith("data: ", c));
+        Assert.Contains(chunks, c => c.Contains("\"content\":\"ok\""));
+        Assert.Equal("data: [DONE]\n\n", chunks[^1]);
     }
 
     [Fact]
@@ -97,6 +99,28 @@ public sealed class V2SchedulerServiceTests
         Assert.Equal(256, result["recompute_from_token"]);
         Assert.Equal(0L, result["kv_bytes_through_main"]);
         Assert.Equal(256, control.Requests[0].RecomputeFromToken);
+    }
+
+    [Fact]
+    public async Task Head_Without_An_Engine_Is_Skipped_Until_Its_Next_Heartbeat()
+    {
+        var (scheduler, _, heads, control, _) = Build();
+        heads.Register(V2Fixtures.Head("head-dead", free: 9)); // most free slots, so routed first
+        control.DownHeads.Add("head-dead");
+        async Task<object> Send() => Assert.IsType<Dictionary<string, object>>(await scheduler.SubmitAsync(
+            new Dictionary<string, object>(), Messages("hi"), "s", 300, 8, null, default))["head_id"];
+
+        Assert.Equal("head-3060", await Send());
+        Assert.Equal("head-3060", await Send());
+        Assert.Single(control.Requests, r => r.Head.Id == "head-dead");
+
+        control.DownHeads.Add("head-3060");
+        await Assert.ThrowsAsync<InvalidOperationException>(Send);
+
+        control.DownHeads.Clear();
+        heads.Heartbeat("head-dead", 9, true);
+        Assert.Equal("head-dead", await Send());
+        Assert.All(heads.Snapshot(), h => Assert.Equal(h.Id == "head-dead" ? 9 : 2, h.FreeSlots));
     }
 
     [Fact]

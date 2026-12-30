@@ -1,6 +1,8 @@
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.Json;
 using Hydra.Shared;
 using Hydra.Shared.V2;
 
@@ -31,6 +33,12 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
     private readonly string _shimUdsPath;
     private bool _healthy;
 
+    /// <summary>Measurement hook, off by default: "request token monotonic_ns" per
+    /// received frame. Pairs with HYDRA_SHIM_TOKEN_TS (same clock on Linux).</summary>
+    private static readonly StreamWriter? TokenTimestamps =
+        Environment.GetEnvironmentVariable("HYDRA_HEAD_TOKEN_TS") is { Length: > 0 } path
+            ? new StreamWriter(path) { AutoFlush = true } : null;
+
     public LlamaShimAdapter(string shimUdsPath)
     {
         _shimUdsPath = shimUdsPath;
@@ -47,40 +55,39 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
         // path is reachable"; per-call connections are opened on demand.
         for (int attempt = 0; attempt < 30; attempt++)
         {
-            Socket? probe = null;
-            try
+            if (await ProbeAsync(ct))
             {
-                probe = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                await probe.ConnectAsync(new UnixDomainSocketEndPoint(_shimUdsPath), ct);
-
-                var header = Protocol.CreateRequestHeader(OpCode.EngineInfo, 0, 0, 0);
-                var buf = new byte[Protocol.REQUEST_HEADER_SIZE];
-                Protocol.WriteRequest(buf, header);
-                await SendAllAsync(probe, buf, CancellationToken.None);
-
-                var resp = new byte[Protocol.RESPONSE_HEADER_SIZE];
-                await ReadExactAsync(probe, resp, CancellationToken.None);
-                var rh = Protocol.ReadResponse(resp);
-                if (rh.Status == (byte)StatusCode.Ok)
-                {
-                    _healthy = true;
-                    Console.WriteLine("[LlamaShimAdapter] llama-shim reachable");
-                    return;
-                }
+                _healthy = true;
+                Console.WriteLine("[LlamaShimAdapter] llama-shim reachable");
+                return;
             }
-            catch (SocketException) when (attempt < 29)
-            {
-                // retry
-            }
-            finally
-            {
-                probe?.Dispose();
-            }
-
             await Task.Delay(TimeSpan.FromSeconds(1), ct);
         }
 
         throw new InvalidOperationException($"Cannot connect to llama-shim at {_shimUdsPath}");
+    }
+
+    /// <summary>ENGINE_INFO round trip. The shim answers it outside the engine lock,
+    /// so a long decode does not make a live engine look dead.</summary>
+    public async Task<bool> ProbeAsync(CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(3));
+        try
+        {
+            using var probe = await ConnectSocketAsync(timeout.Token);
+            var buf = new byte[Protocol.REQUEST_HEADER_SIZE];
+            Protocol.WriteRequest(buf, Protocol.CreateRequestHeader(OpCode.EngineInfo, 0, 0, 0));
+            await SendAllAsync(probe, buf, timeout.Token);
+            var resp = new byte[Protocol.RESPONSE_HEADER_SIZE];
+            await ReadExactAsync(probe, resp, timeout.Token);
+            return Protocol.ReadResponse(resp).Status == (byte)StatusCode.Ok;
+        }
+        catch (Exception ex) when (ex is SocketException or IOException
+            || (ex is OperationCanceledException && !ct.IsCancellationRequested))
+        {
+            return false;
+        }
     }
 
     /// <summary>IEngineAdapter text surface (used by HYDR-8's harness).</summary>
@@ -96,19 +103,23 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
     /// Each call uses a dedicated UDS connection.</summary>
     public async IAsyncEnumerable<EngineToken> ExecuteWithTraceAsync(
         ExecRequestPayload request, ReadOnlyMemory<byte> trace,
-        [EnumeratorCancellation] CancellationToken ct)
+        [EnumeratorCancellation] CancellationToken ct,
+        Func<EngineExecInfo, Task>? onAccepted = null)
     {
         if (!_healthy)
             throw new InvalidOperationException("Adapter not connected to shim");
 
-        using var socket = await ConnectSocketAsync(ct);
+        using var socket = await ConnectForExecAsync(ct);
+        var tokenIndex = 0;
 
         var payload = new byte[HydraV2Abi.ExecRequestSize];
         HydraV2Codec.WriteExecRequest(payload, request);
         var keyBytes = Encoding.UTF8.GetBytes(request.PromptHash.ToString());
 
+        // The prompt follows the 28B struct in the payload: the header's u16
+        // trace length would cap it at 16K tokens and silently wrap beyond.
         var header = Protocol.CreateRequestHeader(OpCode.ExecRequest, (ushort)keyBytes.Length,
-            (ulong)payload.Length, (ushort)trace.Length);
+            (ulong)(payload.Length + trace.Length), 0);
         var sendBuf = new byte[16 + keyBytes.Length + payload.Length + trace.Length];
         Protocol.WriteRequest(sendBuf.AsSpan(0, Protocol.REQUEST_HEADER_SIZE), header);
         keyBytes.CopyTo(sendBuf, 16);
@@ -126,26 +137,33 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
             string meta = resp.MetaLen > 0 ? await ReadStringAsync(socket, (int)resp.MetaLen, ct) : "";
             throw new InvalidOperationException($"Shim returned status 0x{resp.Status:X2}: {meta}");
         }
-        if (resp.MetaLen > 0) await ReadExactAsync(socket, new byte[resp.MetaLen], ct);
-
-        // Token frames: [u32 frameLen][28B TokenEventPayload + UTF-8 text], 0 = EOS.
-        while (!ct.IsCancellationRequested)
+        using (var meta = JsonDocument.Parse(await ReadStringAsync(socket, (int)resp.MetaLen, ct)))
         {
-            var lenBuf = new byte[4];
-            if (!await TryReadExactAsync(socket, lenBuf, ct)) break;
+            if (onAccepted is not null)
+                await onAccepted(new EngineExecInfo(
+                    meta.RootElement.GetProperty("slot_id").GetInt32(),
+                    meta.RootElement.GetProperty("cached_tokens").GetInt32()));
+        }
+
+        // Token frames: [u32 frameLen][28B TokenEventPayload + text bytes], 0 = EOS.
+        // The shim closes without the zero frame when a decode fails, so EOF here throws.
+        var lenBuf = new byte[4];
+        while (true)
+        {
+            await ReadExactAsync(socket, lenBuf, ct);
             uint frameLen = BitConverter.ToUInt32(lenBuf);
             if (frameLen == 0) break;
-            if (frameLen < HydraV2Abi.TokenEventSize) continue;
+            if (frameLen < HydraV2Abi.TokenEventSize)
+                throw new InvalidDataException($"shim token frame too short: {frameLen}");
 
             var frame = new byte[frameLen];
             await ReadExactAsync(socket, frame, ct);
-            // The frame is [28B TokenEventPayload][UTF-8 text]; ReadTokenEvent
-            // requires EXACTLY 28 bytes, so slice off the event before parsing.
+            var receivedAt = Stopwatch.GetTimestamp();
             var tokenEvent = HydraV2Codec.ReadTokenEvent(frame.AsSpan(0, HydraV2Abi.TokenEventSize));
-            var text = frameLen > HydraV2Abi.TokenEventSize
-                ? Encoding.UTF8.GetString(frame, HydraV2Abi.TokenEventSize, (int)(frameLen - HydraV2Abi.TokenEventSize))
-                : string.Empty;
-            yield return new EngineToken(tokenEvent, text);
+            if (TokenTimestamps is not null)
+                lock (TokenTimestamps) TokenTimestamps.WriteLine($"{request.PromptHash} {tokenIndex + 1} {receivedAt}");
+            tokenIndex++;
+            yield return new EngineToken(tokenEvent, frame.AsMemory(HydraV2Abi.TokenEventSize));
         }
     }
 
@@ -183,11 +201,20 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
         return ValueTask.CompletedTask;
     }
 
+    private async Task<Socket> ConnectForExecAsync(CancellationToken ct)
+    {
+        try { return await ConnectSocketAsync(ct); }
+        catch (SocketException ex)
+        {
+            throw new EngineUnavailableException($"llama-shim is not reachable: {ex.Message}", ex);
+        }
+    }
+
     private async ValueTask<Socket> ConnectSocketAsync(CancellationToken ct)
     {
         var s = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-        await s.ConnectAsync(new UnixDomainSocketEndPoint(_shimUdsPath), ct);
-        return s;
+        try { await s.ConnectAsync(new UnixDomainSocketEndPoint(_shimUdsPath), ct); return s; }
+        catch { s.Dispose(); throw; }
     }
 
     private static async Task SendAllAsync(Socket s, byte[] buf, CancellationToken ct)
@@ -212,14 +239,6 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
             if (n <= 0) throw new EndOfStreamException("shim closed connection");
             total += n;
         }
-    }
-
-    private static async Task<bool> TryReadExactAsync(Socket s, byte[] buf, CancellationToken ct)
-    {
-        try { await ReadExactAsync(s, buf, ct); return true; }
-        catch (EndOfStreamException) { return false; }
-        catch (SocketException) { return false; }
-        catch (OperationCanceledException) { return false; }
     }
 
     private static async Task<string> ReadStringAsync(Socket s, int len, CancellationToken ct)

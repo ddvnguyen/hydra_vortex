@@ -130,7 +130,8 @@ await using var server = new StoreServer(cfg, engine, chunkStore, metadata, head
 Console.Error.WriteLine($"[BOOT] StoreServer created, starting RPC on {cfg.Port}");
 Console.Error.Flush();
 var serverTask = server.RunAsync(ct);
-var debugTask = server.StartDebugEndpointAsync(ct);
+// V2 allows no internal HTTP listener; /metrics stays on the client edge port.
+var debugTask = new CoordinatorConfig().V2Enabled ? Task.CompletedTask : server.StartDebugEndpointAsync(ct);
 
 // ── Coordinator DI host ────────────────────────────────────────────────
 Task? coordinatorTask = null;

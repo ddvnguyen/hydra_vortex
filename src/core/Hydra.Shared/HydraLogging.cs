@@ -80,7 +80,12 @@ public static class HydraLogging
             // BatchedOpenTelemetrySinkOptions in v4.0.0; the default
             // OpenTelemetrySinkOptions path delegates batching to the OTel
             // SDK which is what we want anyway.
-            .WriteTo.OpenTelemetry(opts =>
+            ;
+
+        // Standard OTel kill switch: the sink pushes over HTTP, which a V2
+        // deployment with no internal HTTP must be able to turn off.
+        if (!string.Equals(Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED"), "true", StringComparison.OrdinalIgnoreCase))
+            cfg = cfg.WriteTo.OpenTelemetry(opts =>
             {
                 opts.Endpoint = OtelEndpoint;
                 opts.Protocol = OtlpProtocol.HttpProtobuf;
