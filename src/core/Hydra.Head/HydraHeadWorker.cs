@@ -89,7 +89,7 @@ public class HydraHeadWorker : IAsyncDisposable
         throw new InvalidOperationException("Failed to connect to Hydra.Core after 5 attempts");
     }
 
-    private async Task RegisterWithCoreAsync(CancellationToken ct)
+    private async Task<bool> RegisterWithCoreAsync(CancellationToken ct)
     {
         Console.WriteLine("[Head] Sending HEAD_REGISTER to Hydra.Core");
         var registerPayload = new HeadRegisterPayload(
@@ -122,7 +122,7 @@ public class HydraHeadWorker : IAsyncDisposable
                 if ((StatusCode)response.Status == StatusCode.Ok)
                 {
                     Console.WriteLine("[Head] Successfully registered with Hydra.Core");
-                    return;
+                    return true;
                 }
 
                 Console.WriteLine($"[Head] HEAD_REGISTER rejected by Core (status {response.Status}); attempt {attempt + 1}/{maxAttempts}");
@@ -141,6 +141,7 @@ public class HydraHeadWorker : IAsyncDisposable
         }
 
         Console.WriteLine($"[Head] WARNING: not registered with Hydra.Core after {maxAttempts} attempts; continuing unregistered (V2 scheduling will not see this head)");
+        return false;
     }
 
     private async Task InitializeEngineAdapterAsync(CancellationToken ct)
@@ -160,16 +161,20 @@ public class HydraHeadWorker : IAsyncDisposable
     private async Task ReconnectAndRegisterAsync(CancellationToken ct)
     {
         if (ct.IsCancellationRequested) return;
+        int attempt = 0;
         while (!ct.IsCancellationRequested)
         {
             try
             {
                 try { if (_coreClient != null) await _coreClient.DisposeAsync(); } catch { }
-                _coreClient = new RpcClient(_coreHost, _corePort);
+                _coreClient = null;
                 await ConnectToCoreAsync(ct);
-                await RegisterWithCoreAsync(ct);
-                Console.WriteLine("[Head] Reconnected and re-registered with Hydra.Core");
-                return;
+                if (await RegisterWithCoreAsync(ct))
+                {
+                    Console.WriteLine("[Head] Reconnected and re-registered with Hydra.Core");
+                    return;
+                }
+                Console.WriteLine("[Head] Reconnect: registration not yet successful; retrying with backoff");
             }
             catch (OperationCanceledException) when (ct.IsCancellationRequested)
             {
@@ -178,8 +183,12 @@ public class HydraHeadWorker : IAsyncDisposable
             catch (Exception ex)
             {
                 Console.WriteLine($"[Head] Reconnect attempt failed: {ex.Message}; retrying with backoff");
-                try { await Task.Delay(TimeSpan.FromSeconds(2), ct); } catch (OperationCanceledException) { return; }
             }
+
+            var delaySeconds = Math.Min(16, 1 << Math.Min(attempt, 4));
+            attempt++;
+            try { await Task.Delay(TimeSpan.FromSeconds(delaySeconds), ct); }
+            catch (OperationCanceledException) { return; }
         }
     }
 

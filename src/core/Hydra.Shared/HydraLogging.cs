@@ -34,6 +34,8 @@ public static class HydraLogging
     {
         get
         {
+            if (OtelSdkDisabledExplicitTrue)
+                return false;
             if (V2Enabled)
             {
                 // V2 mode: zero HTTP by default. Opt in via explicit endpoint

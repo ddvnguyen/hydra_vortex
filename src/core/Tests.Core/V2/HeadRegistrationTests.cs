@@ -257,7 +257,7 @@ public sealed class HeadRegistrationTests : IAsyncLifetime
     }
 
     [Fact]
-    public async Task Heartbeat_UnknownHead_IsNoOpOk()
+    public async Task Heartbeat_UnknownHead_ReturnsNotFound()
     {
         Assert.NotNull(_server);
         await using var client = new RpcClient("127.0.0.1", _server.Port);

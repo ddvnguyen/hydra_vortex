@@ -6,7 +6,7 @@ After=network.target hydra-core-v2.service
 Type=simple
 Environment=HYDRA_V2_ENABLED=true
 # Instance name encodes head id; example: hydra-head-v2@rtx3060.service
-ExecStart=/usr/bin/taskset -c 4-7 /opt/hydra/bin/Hydra.Head localhost 9000 /tmp/llama-shim-%i.sock /tmp/hydra-head-%i.sock --slots 8
+ExecStart=/usr/bin/taskset -c 4-7 /opt/hydra/bin/Hydra.Head localhost 9500 %t/hydra/llama-shim-%i.sock %t/hydra/hydra-head-%i.sock --head-id %i --slots 8
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal

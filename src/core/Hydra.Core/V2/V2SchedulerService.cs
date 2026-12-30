@@ -96,10 +96,10 @@ public sealed class V2SchedulerService : IWorkerScheduler
         }
 
         // Only metadata is recorded in Main; the KV stays resident on the Head.
-        _directory.BindSlot(decision.Compat, hashes, head.Id, result.SlotId,
-            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
         if (result.EvictedSlot >= 0)
             _directory.EvictSlot(head.Id, result.EvictedSlot);
+        _directory.BindSlot(decision.Compat, hashes, head.Id, result.SlotId,
+            DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
         LastDispatchedNode = head.Id;
         LastDispatchedModel = decision.Compat.WeightsId;

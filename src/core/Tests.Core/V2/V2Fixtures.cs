@@ -22,6 +22,7 @@ internal sealed class FakeTokenizer : IV2Tokenizer
 internal sealed class FakeHeadControl : IV2HeadControl
 {
     public int SlotId { get; set; } = 7;
+    public int EvictedSlot { get; set; } = -1;
     public string Text { get; set; } = "ok";
     public IAsyncEnumerable<byte[]>? Stream { get; set; }
     public List<V2ExecRequest> Requests { get; } = new();
@@ -32,7 +33,7 @@ internal sealed class FakeHeadControl : IV2HeadControl
         Requests.Add(request);
         if (DownHeads.Contains(request.Head.Id))
             throw new V2HeadUnavailableException($"{request.Head.Id} is down");
-        return Task.FromResult(new V2ExecResult(SlotId, 0, Stream, Text));
+        return Task.FromResult(new V2ExecResult(SlotId, 0, Stream, Text, 0, EvictedSlot));
     }
 
     public Task EvictSlotAsync(V2HeadInfo head, int slotId, CancellationToken ct) => Task.CompletedTask;
