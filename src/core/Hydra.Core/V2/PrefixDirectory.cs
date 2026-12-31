@@ -17,7 +17,7 @@ public readonly record struct PrefixMatchResult(
 
 /// <summary>
 /// In-memory, metadata-only prefix directory:
-/// (compat_key, block_hash) -&gt; [head_id, slot_id, ts].
+/// (compat_key, block_hash) -> [head_id, slot_id, ts].
 ///
 /// Main never holds KV payload — this directory is the entire V2 shared state.
 /// Eviction marks entries as stale (tombstone) rather than deleting them so the
@@ -261,27 +261,8 @@ public sealed class PrefixDirectory
     /// <summary>Mark every block of one Head slot as evicted (suffix must be recomputed).</summary>
     public int EvictSlot(string headId, int slotId)
     {
-        var affected = 0;
         lock (_gate)
-        {
-            if (_slotKeys.TryGetValue((headId, slotId), out var keys))
-            {
-                foreach (var key in keys)
-                {
-                    if (!_index.TryGetValue(key, out var list)) continue;
-                    for (var i = 0; i < list.Count; i++)
-                    {
-                        if (list[i].HeadId == headId && list[i].SlotId == slotId && !list[i].Evicted)
-                        {
-                            list[i] = list[i] with { Evicted = true };
-                            affected++;
-                            _evictedEntryCount++;
-                        }
-                    }
-                }
-            }
-        }
-        return affected;
+            return EvictSlotLocked(headId, slotId);
     }
 
     /// <summary>Mark every block of a Head as evicted (e.g. Head heartbeat reports a reboot).</summary>
@@ -293,22 +274,7 @@ public sealed class PrefixDirectory
             if (_headSlots.TryGetValue(headId, out var slots))
             {
                 foreach (var slotId in slots)
-                {
-                    if (!_slotKeys.TryGetValue((headId, slotId), out var keys)) continue;
-                    foreach (var key in keys)
-                    {
-                        if (!_index.TryGetValue(key, out var list)) continue;
-                        for (var i = 0; i < list.Count; i++)
-                        {
-                            if (list[i].HeadId == headId && list[i].SlotId == slotId && !list[i].Evicted)
-                            {
-                                list[i] = list[i] with { Evicted = true };
-                                affected++;
-                                _evictedEntryCount++;
-                            }
-                        }
-                    }
-                }
+                    affected += EvictSlotLocked(headId, slotId);
             }
         }
         return affected;
@@ -323,6 +289,28 @@ public sealed class PrefixDirectory
             _headSlots.Clear();
             _evictedEntryCount = 0;
         }
+    }
+
+    private int EvictSlotLocked(string headId, int slotId)
+    {
+        var affected = 0;
+        if (_slotKeys.TryGetValue((headId, slotId), out var keys))
+        {
+            foreach (var key in keys)
+            {
+                if (!_index.TryGetValue(key, out var list)) continue;
+                for (var i = 0; i < list.Count; i++)
+                {
+                    if (list[i].HeadId == headId && list[i].SlotId == slotId && !list[i].Evicted)
+                    {
+                        list[i] = list[i] with { Evicted = true };
+                        affected++;
+                        _evictedEntryCount++;
+                    }
+                }
+            }
+        }
+        return affected;
     }
 
     private void RecordLocked(CompatTuple compat, ulong blockHash, string headId, int slotId, long timestampMs)
