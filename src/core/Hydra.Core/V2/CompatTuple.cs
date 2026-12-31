@@ -18,6 +18,9 @@ public sealed record CompatTuple
         WeightsId = weightsId;
         KvQuant = kvQuant;
         BlockSize = blockSize;
+        var blockSizeText = blockSize.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        HashSeed = string.Concat(weightsId, "|", kvQuant, "|", blockSizeText);
+        Key = string.Concat(engine, "|", version, "|", HashSeed);
     }
 
     public string Engine { get; }
@@ -27,9 +30,7 @@ public sealed record CompatTuple
     public int BlockSize { get; }
 
     /// <summary>Canonical directory key. Ordinal, stable across processes.</summary>
-    public string Key => string.Concat(
-        Engine, "|", Version, "|", WeightsId, "|", KvQuant, "|",
-        BlockSize.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    public string Key { get; }
 
     /// <summary>
     /// Seed for block hashing. Deliberately excludes engine/version: identical
@@ -37,9 +38,7 @@ public sealed record CompatTuple
     /// (3060) so their prefix directories can be compared, while the directory
     /// key still separates engine-specific KV state.
     /// </summary>
-    public string HashSeed => string.Concat(
-        WeightsId, "|", KvQuant, "|",
-        BlockSize.ToString(System.Globalization.CultureInfo.InvariantCulture));
+    public string HashSeed { get; }
 
     public static CompatTuple Create(
         string engine, string version, string weightsId, string kvQuant,
@@ -54,8 +53,16 @@ public sealed record CompatTuple
     }
 
     /// <summary>Rebind a template tuple to a concrete Head's engine/version.</summary>
-    public CompatTuple WithEngine(string engine, string version) =>
-        Create(engine, version, WeightsId, KvQuant, BlockSize);
+    public CompatTuple WithEngine(string engine, string version)
+    {
+        if (string.Equals(Engine, engine, StringComparison.Ordinal)
+            && string.Equals(Version, version, StringComparison.Ordinal))
+        {
+            return this;
+        }
+
+        return Create(engine, version, WeightsId, KvQuant, BlockSize);
+    }
 }
 
 /// <summary>Bridge from the V1 identity models to the strict V2 tuple.</summary>
