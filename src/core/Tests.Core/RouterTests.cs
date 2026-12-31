@@ -153,6 +153,30 @@ public sealed class RouterTests
 	}
 
 	[Fact]
+	public void SummarizeMessages_ComputeSessionIdFalse_MatchesTokenCountsAndPrefixHash()
+	{
+		var msgs = new List<Dictionary<string, object>>
+		{
+			new() { ["role"] = "system", ["content"] = "You are a precise coding assistant." },
+			new() { ["role"] = "user", ["content"] = "Explain how UTF-8 encoding works." },
+			new() { ["role"] = "assistant", ["content"] = "UTF-8 is a variable-width character encoding." },
+			new() { ["role"] = "user", ["content"] = "Thanks!" },
+		};
+
+		var full = Router.SummarizeMessages(msgs, computeSessionId: true);
+		var skipped = Router.SummarizeMessages(msgs, computeSessionId: false);
+
+		Assert.StartsWith("sess_", full.SessionId);
+		Assert.Equal(29, full.SessionId.Length);
+		Assert.Equal(string.Empty, skipped.SessionId);
+		Assert.Equal(full.EstimatedTokens, skipped.EstimatedTokens);
+		Assert.Equal(full.PrefixHash, skipped.PrefixHash);
+		Assert.Equal(full.SystemPromptTokens, skipped.SystemPromptTokens);
+		Assert.NotNull(skipped.PrefixHash);
+		Assert.True(skipped.SystemPromptTokens > 0);
+	}
+
+	[Fact]
 	public void Pick_Best_Prefill_Worker_Respects_Priority()
 	{
 		var workers = new List<WorkerConfig>

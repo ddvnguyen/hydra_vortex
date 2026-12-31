@@ -52,6 +52,7 @@ public sealed class V2SchedulerService : IWorkerScheduler
     public string? LastDispatchedModelName { get; private set; }
     public string? LastDispatchedModelQuant { get; private set; }
     public uint LastDispatchedModelCapabilities { get; private set; }
+    public bool RequiresMessageSummary => false;
     public int WarmLeaseCount => _directory.EntryCount;
 
     public async Task<object> SubmitAsync(
