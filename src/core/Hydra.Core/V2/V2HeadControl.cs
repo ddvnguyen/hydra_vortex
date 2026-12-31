@@ -129,9 +129,12 @@ public sealed class RpcV2HeadControl : IV2HeadControl
                     $"status={response.Status} meta={Encoding.UTF8.GetString(metaBuf)}");
 
             using var meta = JsonDocument.Parse(metaBuf);
+            var compactFrames = meta.RootElement.TryGetProperty("token_frame", out var frameEl)
+                && frameEl.ValueKind == JsonValueKind.String
+                && string.Equals(frameEl.GetString(), "raw_utf8", StringComparison.Ordinal);
             return new V2ExecResult(
                 meta.RootElement.GetProperty("slot_id").GetInt32(), 0,
-                ReadTokensAsync(stream, ct), null,
+                ReadTokensAsync(stream, compactFrames, ct), null,
                 meta.RootElement.GetProperty("cached_tokens").GetInt32());
         }
         catch
@@ -141,23 +144,52 @@ public sealed class RpcV2HeadControl : IV2HeadControl
         }
     }
 
-    /// <summary>[u32 len][28B TokenEvent + UTF-8 text]*, then [u32 0]. A connection
-    /// that closes before the zero frame is a failed generation, not a short one.</summary>
-    private static async IAsyncEnumerable<byte[]> ReadTokensAsync(
-        NetworkStream stream, [EnumeratorCancellation] CancellationToken ct)
+    /// <summary>
+    /// Compact mode ("token_frame": "raw_utf8"): [u32 (textLen + 1)][UTF-8 text]*, then [u32 0].
+    /// Legacy mode: [u32 len][28B TokenEvent + UTF-8 text]*, then [u32 0].
+    /// A connection that closes before the zero frame is a failed generation, not a short one.
+    /// </summary>
+    internal static async IAsyncEnumerable<byte[]> ReadTokensAsync(
+        Stream stream, bool compactFrames, [EnumeratorCancellation] CancellationToken ct)
     {
         await using var _ = stream;
         var len = new byte[4];
+        byte[]? legacyHeader = null;
         while (true)
         {
             await stream.ReadExactlyAsync(len, ct);
             var n = BinaryPrimitives.ReadUInt32LittleEndian(len);
             if (n == 0) yield break;
-            if (n < HydraV2Abi.TokenEventSize || n > 1 << 20)
-                throw new InvalidDataException($"bad token frame length {n}");
-            var frame = new byte[n];
-            await stream.ReadExactlyAsync(frame, ct);
-            yield return frame[HydraV2Abi.TokenEventSize..];
+            if (compactFrames)
+            {
+                if (n > (1 << 20) + 1)
+                    throw new InvalidDataException($"bad token frame length {n}");
+                var textLen = (int)(n - 1);
+                if (textLen == 0)
+                {
+                    yield return Array.Empty<byte>();
+                    continue;
+                }
+                var text = new byte[textLen];
+                await stream.ReadExactlyAsync(text, ct);
+                yield return text;
+            }
+            else
+            {
+                if (n < HydraV2Abi.TokenEventSize || n > 1 << 20)
+                    throw new InvalidDataException($"bad token frame length {n}");
+                legacyHeader ??= new byte[HydraV2Abi.TokenEventSize];
+                await stream.ReadExactlyAsync(legacyHeader, ct);
+                var textLen = (int)(n - HydraV2Abi.TokenEventSize);
+                if (textLen == 0)
+                {
+                    yield return Array.Empty<byte>();
+                    continue;
+                }
+                var text = new byte[textLen];
+                await stream.ReadExactlyAsync(text, ct);
+                yield return text;
+            }
         }
     }
 

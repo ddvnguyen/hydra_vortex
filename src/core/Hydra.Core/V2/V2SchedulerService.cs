@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Json;
@@ -23,6 +24,7 @@ public sealed class V2SchedulerService : IWorkerScheduler
     private readonly ILogger _log;
     private readonly object _routeGate = new();
     private static readonly TimeSpan QueueTimeout = TimeSpan.FromSeconds(120);
+    private static readonly byte[] SseDone = "data: [DONE]\n\n"u8.ToArray();
 
     public V2SchedulerService(
         IV2Tokenizer tokenizer,
@@ -174,31 +176,164 @@ public sealed class V2SchedulerService : IWorkerScheduler
         Reply r, IDisposable lease, [EnumeratorCancellation] CancellationToken ct)
     {
         using var _ = lease;
-        yield return Sse(Envelope(r, "chat.completion.chunk",
-            new { index = 0, delta = new { role = "assistant", content = "" }, finish_reason = (string?)null }));
+        var chunkBuf = new ArrayBufferWriter<byte>(512);
+        var templateBuf = new ArrayBufferWriter<byte>(512);
+        using var jsonWriter = new Utf8JsonWriter(chunkBuf);
+
+        yield return WriteRoleChunk(chunkBuf, jsonWriter, r);
+
+        var (valueStart, valueEnd) = WriteTokenTemplate(templateBuf, jsonWriter, r);
 
         // Tokens can split a UTF-8 character; the decoder holds partial bytes back.
         var decoder = Encoding.UTF8.GetDecoder();
         var produced = 0;
-        await foreach (var piece in (r.Result.Stream ?? EmptyStream()).WithCancellation(ct))
+        var chars = ArrayPool<char>.Shared.Rent(64);
+        try
         {
-            produced++;
-            var chars = new char[Encoding.UTF8.GetMaxCharCount(piece.Length)];
-            var n = decoder.GetChars(piece, chars, flush: false);
-            if (n == 0) continue;
-            yield return Sse(Envelope(r, "chat.completion.chunk",
-                new { index = 0, delta = new { content = new string(chars, 0, n) }, finish_reason = (string?)null }));
+            await foreach (var piece in (r.Result.Stream ?? EmptyStream()).WithCancellation(ct))
+            {
+                produced++;
+                var maxChars = Encoding.UTF8.GetMaxCharCount(piece.Length);
+                if (maxChars > chars.Length)
+                {
+                    var next = ArrayPool<char>.Shared.Rent(maxChars);
+                    ArrayPool<char>.Shared.Return(chars);
+                    chars = next;
+                }
+                var n = decoder.GetChars(piece, chars, flush: false);
+                if (n == 0) continue;
+                yield return WriteTokenChunk(chunkBuf, jsonWriter, templateBuf, valueStart, valueEnd, chars, n);
+            }
+        }
+        finally
+        {
+            ArrayPool<char>.Shared.Return(chars);
         }
 
-        var last = Envelope(r, "chat.completion.chunk",
-            new { index = 0, delta = new { }, finish_reason = produced >= r.MaxTokens ? "length" : "stop" });
-        last["usage"] = Usage(r, produced);
-        yield return Sse(last);
-        yield return Encoding.UTF8.GetBytes("data: [DONE]\n\n");
+        yield return WriteFinalChunk(chunkBuf, jsonWriter, r, produced);
+        yield return SseDone;
     }
 
-    private static byte[] Sse(object chunk) =>
-        Encoding.UTF8.GetBytes($"data: {JsonSerializer.Serialize(chunk)}\n\n");
+    private static byte[] WriteRoleChunk(ArrayBufferWriter<byte> buf, Utf8JsonWriter writer, Reply r)
+    {
+        buf.ResetWrittenCount();
+        buf.Write("data: "u8);
+        writer.Reset(buf);
+        writer.WriteStartObject();
+        WriteStaticHeaderFields(writer, r);
+        writer.WriteStartArray("choices");
+        writer.WriteStartObject();
+        writer.WriteNumber("index", 0);
+        writer.WriteStartObject("delta");
+        writer.WriteString("role", "assistant");
+        writer.WriteString("content", "");
+        writer.WriteEndObject();
+        writer.WriteNull("finish_reason");
+        writer.WriteEndObject();
+        writer.WriteEndArray();
+        WriteRoutingFields(writer, r);
+        writer.WriteEndObject();
+        writer.Flush();
+        buf.Write("\n\n"u8);
+        return buf.WrittenSpan.ToArray();
+    }
+
+    private static (int ValueStart, int ValueEnd) WriteTokenTemplate(
+        ArrayBufferWriter<byte> templateBuf, Utf8JsonWriter writer, Reply r)
+    {
+        templateBuf.ResetWrittenCount();
+        templateBuf.Write("data: "u8);
+        writer.Reset(templateBuf);
+        writer.WriteStartObject();
+        WriteStaticHeaderFields(writer, r);
+        writer.WriteStartArray("choices");
+        writer.WriteStartObject();
+        writer.WriteNumber("index", 0);
+        writer.WriteStartObject("delta");
+        writer.WritePropertyName("content");
+        writer.Flush();
+        var valueStart = templateBuf.WrittenCount;
+        writer.WriteStringValue("");
+        writer.Flush();
+        var valueEnd = templateBuf.WrittenCount;
+        writer.WriteEndObject();
+        writer.WriteNull("finish_reason");
+        writer.WriteEndObject();
+        writer.WriteEndArray();
+        WriteRoutingFields(writer, r);
+        writer.WriteEndObject();
+        writer.Flush();
+        templateBuf.Write("\n\n"u8);
+        return (valueStart, valueEnd);
+    }
+
+    private static byte[] WriteTokenChunk(
+        ArrayBufferWriter<byte> chunkBuf,
+        Utf8JsonWriter writer,
+        ArrayBufferWriter<byte> templateBuf,
+        int valueStart,
+        int valueEnd,
+        char[] chars,
+        int charCount)
+    {
+        var template = templateBuf.WrittenSpan;
+        chunkBuf.ResetWrittenCount();
+        chunkBuf.Write(template[..valueStart]);
+        writer.Reset(chunkBuf);
+        writer.WriteStringValue(chars.AsSpan(0, charCount));
+        writer.Flush();
+        chunkBuf.Write(template[valueEnd..]);
+        return chunkBuf.WrittenSpan.ToArray();
+    }
+
+    private static byte[] WriteFinalChunk(ArrayBufferWriter<byte> buf, Utf8JsonWriter writer, Reply r, int produced)
+    {
+        buf.ResetWrittenCount();
+        buf.Write("data: "u8);
+        writer.Reset(buf);
+        writer.WriteStartObject();
+        WriteStaticHeaderFields(writer, r);
+        writer.WriteStartArray("choices");
+        writer.WriteStartObject();
+        writer.WriteNumber("index", 0);
+        writer.WriteStartObject("delta");
+        writer.WriteEndObject();
+        writer.WriteString("finish_reason", produced >= r.MaxTokens ? "length" : "stop");
+        writer.WriteEndObject();
+        writer.WriteEndArray();
+        WriteRoutingFields(writer, r);
+        writer.WriteStartObject("usage");
+        writer.WriteNumber("prompt_tokens", r.PromptTokens);
+        writer.WriteNumber("completion_tokens", produced);
+        writer.WriteNumber("total_tokens", r.PromptTokens + produced);
+        writer.WriteStartObject("prompt_tokens_details");
+        writer.WriteNumber("cached_tokens", r.Result.CachedTokens);
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+        writer.WriteEndObject();
+        writer.Flush();
+        buf.Write("\n\n"u8);
+        return buf.WrittenSpan.ToArray();
+    }
+
+    private static void WriteStaticHeaderFields(Utf8JsonWriter writer, Reply r)
+    {
+        writer.WriteString("id", r.Id);
+        writer.WriteString("object", "chat.completion.chunk");
+        writer.WriteNumber("created", r.Created);
+        writer.WriteString("model", r.Decision.Compat.WeightsId);
+    }
+
+    private static void WriteRoutingFields(Utf8JsonWriter writer, Reply r)
+    {
+        writer.WriteString("head_id", r.Head.Id);
+        writer.WriteString("engine", r.Head.Engine);
+        writer.WriteNumber("slot_id", r.Result.SlotId);
+        writer.WriteNumber("prefix_blocks_hit", r.Decision.MatchedBlocks);
+        writer.WriteNumber("recompute_from_token", r.Decision.RecomputeFromToken);
+        writer.WriteString("route_reason", r.Decision.Reason);
+        writer.WriteNumber("kv_bytes_through_main", r.Result.KvBytesThroughMain);
+    }
 
     /// <summary>
     /// Route and reserve atomically so concurrent requests see each other's load.

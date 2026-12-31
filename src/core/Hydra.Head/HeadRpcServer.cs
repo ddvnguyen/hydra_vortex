@@ -130,26 +130,35 @@ internal sealed class HeadRpcServer : RpcServer
 
         Console.WriteLine($"[HeadRpc] EXEC_REQUEST key={key} id={requestId} tokens_or_bytes={trace.Length} mode={decodeMode} max={exec.MaxTokens}");
 
-        // Accepted: Ok header + JSON meta, then the shim's own framing relayed
-        // as is: [u32 len][28B TokenEvent + text bytes]*, [u32 0].
+        // Accepted: Ok header + JSON meta, then compact UTF-8 token frames:
+        // [u32 (textLen + 1)][UTF-8 text bytes]*, [u32 0] for EOS.
         var accepted = false;
         try
         {
             await foreach (var token in _worker.ExecuteViaAdapterAsync(requestId, exec, trace, async info =>
             {
-                var meta = JsonSerializer.Serialize(new { slot_id = info.SlotId, cached_tokens = info.CachedTokens });
+                var meta = JsonSerializer.Serialize(new
+                {
+                    slot_id = info.SlotId,
+                    cached_tokens = info.CachedTokens,
+                    token_frame = "raw_utf8",
+                });
                 accepted = true;
                 await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, (uint)Encoding.UTF8.GetByteCount(meta), 0, ct);
                 await WriteMetaAsync(writer, meta, ct);
             }, ct))
             {
-                var frame = new byte[4 + HydraV2Abi.TokenEventSize + token.Text.Length];
-                BinaryPrimitives.WriteUInt32LittleEndian(frame, (uint)(frame.Length - 4));
-                HydraV2Codec.WriteTokenEvent(frame.AsSpan(4, HydraV2Abi.TokenEventSize), token.Event);
-                token.Text.Span.CopyTo(frame.AsSpan(4 + HydraV2Abi.TokenEventSize));
-                await WritePayloadAsync(writer, frame, ct);
+                var textLen = token.Text.Length;
+                var span = writer.GetSpan(4 + textLen);
+                BinaryPrimitives.WriteUInt32LittleEndian(span, (uint)(textLen + 1));
+                token.Text.Span.CopyTo(span.Slice(4, textLen));
+                writer.Advance(4 + textLen);
+                await writer.FlushAsync(ct);
             }
-            await WritePayloadAsync(writer, new byte[4], ct);
+            var eos = writer.GetSpan(4);
+            BinaryPrimitives.WriteUInt32LittleEndian(eos, 0u);
+            writer.Advance(4);
+            await writer.FlushAsync(ct);
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
