@@ -5406,8 +5406,15 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 	/// Phase values are per-phase durations (WorkItem.RecordPhase), so they sum
 	/// to ≈ total_ms and can be rendered as stacked bars.
 	/// </summary>
-	internal void EmitTimeline(WorkItem item, string status = "done", bool isFinal = true)
+	internal void EmitTimeline(
+		WorkItem item,
+		string status = "done",
+		bool isFinal = true,
+		TextWriter? stderr = null,
+		ILogger? logger = null)
 	{
+		var err = stderr ?? Console.Error;
+		var log = logger ?? Log.Logger;
 		var node = item.PrefillWorker?.Name ?? item.DecodeWorker?.Name ?? "unknown";
 		var routeType = RouteLabel(item);
 		var totalMs = item.Phases.GetValueOrDefault("total_ms");
@@ -5443,7 +5450,7 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 		var timestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 		var prefixHit = item.PrefixCacheHit ? "true" : "false";
 		var totalSegment = isFinal ? $"total_ms={totalMs} " : "";
-		Console.Error.WriteLine(
+		err.WriteLine(
 			$"event=request_timeline timestamp_ms={timestampMs} " +
 			$"trace_id={item.TraceId} session_id={item.SessionId} " +
 			$"queue_wait_ms={queueWaitMs} node={node} " +
@@ -5464,7 +5471,7 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 		);
 		if (isFinal)
 		{
-			Log.Information("event=request_timeline timestamp_ms={TimestampMs} trace_id={TraceId} session_id={SessionId} queue_wait_ms={QueueWaitMs} node={Node} route_type={RouteType} prefill_node={PrefillNode} decode_node={DecodeNode} prefill_model={PrefillModel} decode_model={DecodeModel} request_model={RequestModel} prefill_ms={PrefillMs} model_load_ms={ModelLoadMs} save_kv_ms={SaveKvMs} save_kv_rpc_ms={SaveKvRpcMs} save_kv_store_ms={SaveKvStoreMs} restore_kv_ms={RestoreKvMs} decode_ms={DecodeMs} total_ms={TotalMs} tokens_in={TokensIn} tokens_out={TokensOut} kv_bytes={KvBytes} prefix_hit={PrefixHit} status={Status}",
+			log.Information("event=request_timeline timestamp_ms={TimestampMs} trace_id={TraceId} session_id={SessionId} queue_wait_ms={QueueWaitMs} node={Node} route_type={RouteType} prefill_node={PrefillNode} decode_node={DecodeNode} prefill_model={PrefillModel} decode_model={DecodeModel} request_model={RequestModel} prefill_ms={PrefillMs} model_load_ms={ModelLoadMs} save_kv_ms={SaveKvMs} save_kv_rpc_ms={SaveKvRpcMs} save_kv_store_ms={SaveKvStoreMs} restore_kv_ms={RestoreKvMs} decode_ms={DecodeMs} total_ms={TotalMs} tokens_in={TokensIn} tokens_out={TokensOut} kv_bytes={KvBytes} prefix_hit={PrefixHit} status={Status}",
 				timestampMs,
 				item.TraceId, item.SessionId,
 				queueWaitMs, node,
@@ -5482,7 +5489,7 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 		}
 		else
 		{
-			Log.Information("event=request_timeline timestamp_ms={TimestampMs} trace_id={TraceId} session_id={SessionId} queue_wait_ms={QueueWaitMs} node={Node} route_type={RouteType} prefill_node={PrefillNode} decode_node={DecodeNode} prefill_model={PrefillModel} decode_model={DecodeModel} request_model={RequestModel} prefill_ms={PrefillMs} model_load_ms={ModelLoadMs} save_kv_ms={SaveKvMs} save_kv_rpc_ms={SaveKvRpcMs} save_kv_store_ms={SaveKvStoreMs} restore_kv_ms={RestoreKvMs} decode_ms={DecodeMs} tokens_in={TokensIn} tokens_out={TokensOut} kv_bytes={KvBytes} prefix_hit={PrefixHit} status={Status}",
+			log.Information("event=request_timeline timestamp_ms={TimestampMs} trace_id={TraceId} session_id={SessionId} queue_wait_ms={QueueWaitMs} node={Node} route_type={RouteType} prefill_node={PrefillNode} decode_node={DecodeNode} prefill_model={PrefillModel} decode_model={DecodeModel} request_model={RequestModel} prefill_ms={PrefillMs} model_load_ms={ModelLoadMs} save_kv_ms={SaveKvMs} save_kv_rpc_ms={SaveKvRpcMs} save_kv_store_ms={SaveKvStoreMs} restore_kv_ms={RestoreKvMs} decode_ms={DecodeMs} tokens_in={TokensIn} tokens_out={TokensOut} kv_bytes={KvBytes} prefix_hit={PrefixHit} status={Status}",
 				timestampMs,
 				item.TraceId, item.SessionId,
 				queueWaitMs, node,

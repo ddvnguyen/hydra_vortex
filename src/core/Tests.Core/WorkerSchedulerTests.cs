@@ -987,10 +987,6 @@ public sealed class MergedDecodeModelAliasTests
     }
 }
 
-[CollectionDefinition("TimelineLogging", DisableParallelization = true)]
-public sealed class TimelineLoggingCollection;
-
-[Collection("TimelineLogging")]
 public sealed class EmitTimelineTests
 {
     private sealed class CapturingLogSink : Serilog.Core.ILogEventSink
@@ -1030,29 +1026,18 @@ public sealed class EmitTimelineTests
         bool? isFinal)
     {
         var sink = new CapturingLogSink();
-        var origErr = Console.Error;
-        var origLogger = Serilog.Log.Logger;
-        var sw = new StringWriter();
-        try
-        {
-            Console.SetError(sw);
-            Serilog.Log.Logger = new Serilog.LoggerConfiguration()
-                .MinimumLevel.Information()
-                .WriteTo.Sink(sink)
-                .CreateLogger();
+        using var sw = new StringWriter();
+        using var logger = new Serilog.LoggerConfiguration()
+            .MinimumLevel.Information()
+            .WriteTo.Sink(sink)
+            .CreateLogger();
 
-            if (status is null && isFinal is null)
-                scheduler.EmitTimeline(item);
-            else if (isFinal is null)
-                scheduler.EmitTimeline(item, status!);
-            else
-                scheduler.EmitTimeline(item, status ?? "done", isFinal.Value);
-        }
-        finally
-        {
-            Console.SetError(origErr);
-            Serilog.Log.Logger = origLogger;
-        }
+        if (status is null && isFinal is null)
+            scheduler.EmitTimeline(item, stderr: sw, logger: logger);
+        else if (isFinal is null)
+            scheduler.EmitTimeline(item, status!, stderr: sw, logger: logger);
+        else
+            scheduler.EmitTimeline(item, status ?? "done", isFinal.Value, stderr: sw, logger: logger);
 
         var lines = sw.ToString()
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
