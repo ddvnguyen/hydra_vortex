@@ -152,3 +152,117 @@ public sealed class StoreHttpDebugTests : IAsyncLifetime
         return port;
     }
 }
+
+[Collection("SerializedPG")]
+public sealed class StoreHttpDebugPostgresTests : IAsyncLifetime
+{
+    private DirectoryInfo? _storeDir;
+    private StoreMetadata? _meta;
+    private StoreServer? _server;
+    private HttpClient? _httpClient;
+    private int _debugPort;
+    private CancellationTokenSource? _cts;
+
+    public async Task InitializeAsync()
+    {
+        var connStr = Environment.GetEnvironmentVariable("HYDRA_STORE_PG_CONN")
+            ?? "Host=localhost;Database=hydra_store;Username=hydra;Password=hydra";
+
+        _meta = new StoreMetadata(connStr);
+        await _meta.EnsureSchemaAsync(CancellationToken.None);
+        await using (var conn = await _meta.DataSource.OpenConnectionAsync())
+        await using (var cleanup = conn.CreateCommand())
+        {
+            cleanup.CommandText =
+                "DELETE FROM session_chunks; DELETE FROM kv_manifests; DELETE FROM sessions; DELETE FROM chunks";
+            await cleanup.ExecuteNonQueryAsync();
+        }
+
+        _debugPort = GetFreeEphemeralPort();
+        _storeDir = new DirectoryInfo(
+            Path.Combine(Path.GetTempPath(), $"hydra-store-http-pg-test-{Guid.NewGuid():N}"));
+        _storeDir.Create();
+
+        var engine = new StorageEngine(_storeDir);
+        var chunkStore = new ChunkStore(_storeDir);
+        var cfg = new StoreConfig
+        {
+            Host = "127.0.0.1",
+            Port = 0,
+            DebugHttpPort = _debugPort,
+            StoreDir = _storeDir.FullName,
+        };
+
+        _server = new StoreServer(cfg, engine, chunkStore, _meta);
+        _cts = new CancellationTokenSource();
+
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _ = Task.Run(() => _server.StartDebugEndpointAsync(_cts.Token, () => started.TrySetResult()));
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(15));
+
+        _httpClient = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+    }
+
+    public async Task DisposeAsync()
+    {
+        try
+        {
+            _cts?.Cancel();
+            await Task.Delay(500);
+        }
+        finally
+        {
+            _httpClient?.Dispose();
+            if (_server is not null)
+                await _server.DisposeAsync();
+            if (_meta is not null)
+                await _meta.DisposeAsync();
+            _cts?.Dispose();
+            if (_storeDir is not null && _storeDir.Exists)
+                _storeDir.Delete(recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task GET_DevDebug_WithPostgresMetadata_ReturnsRecentSessionSummaries()
+    {
+        await _meta!.RegisterChunkAsync("dbg_chunk", 256);
+        await _meta.UpsertManifestAsync("sess_dbg_older", 100, 4096, [new ChunkRef(0, "dbg_chunk", 256)]);
+        await _meta.UpsertManifestAsync("sess_dbg_newer", 200, 8192, [new ChunkRef(0, "dbg_chunk", 256)]);
+
+        await using (var conn = await _meta.DataSource.OpenConnectionAsync())
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                UPDATE sessions SET updated_at = now() - interval '2 minutes' WHERE session_id = 'sess_dbg_older';
+                UPDATE sessions SET updated_at = now() - interval '1 minute'  WHERE session_id = 'sess_dbg_newer';
+                """;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var response = await _httpClient!.GetAsync($"http://127.0.0.1:{_debugPort}/debug");
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+
+        var body = await response.Content.ReadAsStringAsync();
+        using var doc = System.Text.Json.JsonDocument.Parse(body);
+        var sessions = doc.RootElement.GetProperty("sessions");
+        Assert.Equal(2, sessions.GetArrayLength());
+
+        Assert.Equal("sess_dbg_newer", sessions[0].GetProperty("session_id").GetString());
+        Assert.Equal(200, sessions[0].GetProperty("n_past").GetInt32());
+        Assert.Equal(8192L, sessions[0].GetProperty("total_size").GetInt64());
+
+        Assert.Equal("sess_dbg_older", sessions[1].GetProperty("session_id").GetString());
+        Assert.Equal(100, sessions[1].GetProperty("n_past").GetInt32());
+        Assert.Equal(4096L, sessions[1].GetProperty("total_size").GetInt64());
+    }
+
+    private static int GetFreeEphemeralPort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        listener.Stop();
+        return port;
+    }
+}

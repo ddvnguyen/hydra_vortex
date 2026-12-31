@@ -170,6 +170,51 @@ public sealed class StoreMetadata : IAsyncDisposable
         await cmd.ExecuteNonQueryAsync(ct);
     }
 
+    public async Task<HashSet<string>> GetExistingChunkHashesAsync(
+        IReadOnlyCollection<string> hashes, CancellationToken ct = default)
+    {
+        var existing = new HashSet<string>(StringComparer.Ordinal);
+        if (hashes.Count == 0)
+            return existing;
+
+        var hashArray = hashes as string[] ?? hashes.ToArray();
+        await using var conn = await _dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT hash FROM chunks WHERE hash = ANY(@hashes)";
+        cmd.Parameters.AddWithValue("hashes", hashArray);
+
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            existing.Add(reader.GetString(0));
+        return existing;
+    }
+
+    public async Task RegisterChunksAsync(
+        IReadOnlyList<(string Hash, int Size)> chunks, CancellationToken ct = default)
+    {
+        if (chunks.Count == 0)
+            return;
+
+        var hashes = new string[chunks.Count];
+        var sizes = new int[chunks.Count];
+        for (var i = 0; i < chunks.Count; i++)
+        {
+            hashes[i] = chunks[i].Hash;
+            sizes[i] = chunks[i].Size;
+        }
+
+        await using var conn = await _dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = """
+            INSERT INTO chunks (hash, size)
+            SELECT * FROM unnest(@hashes, @sizes)
+            ON CONFLICT (hash) DO NOTHING
+            """;
+        cmd.Parameters.AddWithValue("hashes", hashes);
+        cmd.Parameters.AddWithValue("sizes", sizes);
+        await cmd.ExecuteNonQueryAsync(ct);
+    }
+
     public async Task UpsertManifestAsync(
         string sessionId, int nPast, long totalSize,
         IReadOnlyList<ChunkRef> chunks, CancellationToken ct = default,
@@ -289,6 +334,31 @@ public sealed class StoreMetadata : IAsyncDisposable
         cmd.CommandText = "DELETE FROM chunks WHERE hash = @hash";
         cmd.Parameters.AddWithValue("hash", hash);
         await cmd.ExecuteNonQueryAsync(ct);
+    }
+
+    public async Task DeleteChunksAsync(
+        IReadOnlyCollection<string> hashes, CancellationToken ct = default)
+    {
+        if (hashes.Count == 0)
+            return;
+
+        var hashArray = hashes as string[] ?? hashes.ToArray();
+        await using var conn = await _dataSource.OpenConnectionAsync(ct);
+        await using var tx = await conn.BeginTransactionAsync(ct);
+
+        await using var delSc = conn.CreateCommand();
+        delSc.Transaction = tx;
+        delSc.CommandText = "DELETE FROM session_chunks WHERE hash = ANY(@hashes)";
+        delSc.Parameters.AddWithValue("hashes", hashArray);
+        await delSc.ExecuteNonQueryAsync(ct);
+
+        await using var delC = conn.CreateCommand();
+        delC.Transaction = tx;
+        delC.CommandText = "DELETE FROM chunks WHERE hash = ANY(@hashes)";
+        delC.Parameters.AddWithValue("hashes", hashArray);
+        await delC.ExecuteNonQueryAsync(ct);
+
+        await tx.CommitAsync(ct);
     }
 
     public async Task<int?> GetNPastAsync(string sessionId, CancellationToken ct = default)
@@ -536,6 +606,21 @@ public sealed class StoreMetadata : IAsyncDisposable
         await using var reader = await cmd.ExecuteReaderAsync(ct);
         while (await reader.ReadAsync(ct))
             results.Add(reader.GetString(0));
+        return results;
+    }
+
+    public async Task<List<(string SessionId, int NPast, long TotalSize)>> GetRecentSessionSummariesAsync(
+        int n, CancellationToken ct = default)
+    {
+        await using var conn = await _dataSource.OpenConnectionAsync(ct);
+        await using var cmd = conn.CreateCommand();
+        cmd.CommandText = "SELECT session_id, n_past, total_size FROM sessions ORDER BY updated_at DESC LIMIT @lim";
+        cmd.Parameters.AddWithValue("lim", n);
+
+        var results = new List<(string, int, long)>();
+        await using var reader = await cmd.ExecuteReaderAsync(ct);
+        while (await reader.ReadAsync(ct))
+            results.Add((reader.GetString(0), reader.GetInt32(1), reader.GetInt64(2)));
         return results;
     }
 

@@ -200,6 +200,7 @@ public sealed class StoreServer : RpcServer
 		try
 		{
 			var chunks = new List<ChunkRef>();
+			var newChunks = new List<(string Hash, int Size)>();
 			var totalNew = 0;
 
  		await ChunkEngine.ChunkAndHashFromPipeAsync(reader, payloadLen,
@@ -210,10 +211,13 @@ public sealed class StoreServer : RpcServer
 
  					 if (await _chunkStore.StoreChunkAsync(hash, chunkData, innerCt))
  					 {
- 						 await Metadata.RegisterChunkAsync(hash, chunkData.Length, innerCt);
+ 						 newChunks.Add((hash, chunkData.Length));
  						 Interlocked.Increment(ref totalNew);
  					 }
  				 }, ct);
+
+			if (newChunks.Count > 0)
+				await Metadata.RegisterChunksAsync(newChunks, ct);
 
 			var totalChunks = chunks.Count;
 			var deduped = totalChunks - totalNew;
@@ -351,32 +355,48 @@ public sealed class StoreServer : RpcServer
 				candidateHashes = JsonSerializer.Deserialize<List<string>>(json) ?? [];
 			}
 
+			var distinctCandidates = candidateHashes.Distinct().ToList();
+			var existingInPg = distinctCandidates.Count > 0
+				? await Metadata.GetExistingChunkHashesAsync(distinctCandidates, ct)
+				: new HashSet<string>(StringComparer.Ordinal);
+
 			var missingHashes = new List<string>();
-			foreach (var h in candidateHashes.Distinct())
+			var toBackfill = new List<(string Hash, int Size)>();
+			var staleInPg = new List<string>();
+			foreach (var h in distinctCandidates)
 			{
 				if (_chunkStore.HasChunk(h))
 				{
 					// On disk but potentially absent from PG — backfill to keep PG consistent.
-					if (!await Metadata.HasChunkAsync(h, ct))
+					if (!existingInPg.Contains(h))
 					{
 						var path = _chunkStore.GetChunkPath(h);
 						var size = path is not null ? new FileInfo(path).Length : 0;
-						await Metadata.RegisterChunkAsync(h, (int)size, ct);
-						_log.Debug("SyncMissing: backfilled PG row for on-disk chunk {Hash}", h);
+						toBackfill.Add((h, (int)size));
 					}
 					continue;
 				}
-				if (!await Metadata.HasChunkAsync(h, ct))
+				if (!existingInPg.Contains(h))
 				{
 					missingHashes.Add(h);
 				}
 				else
 				{
 					_log.Warning("SyncMissing: hash {Hash} exists in PG but missing from disk — deleting stale PG row", h);
-					await Metadata.DeleteChunkAsync(h, ct);
+					staleInPg.Add(h);
 					missingHashes.Add(h);
 				}
 			}
+
+			if (toBackfill.Count > 0)
+			{
+				await Metadata.RegisterChunksAsync(toBackfill, ct);
+				foreach (var (h, _) in toBackfill)
+					_log.Debug("SyncMissing: backfilled PG row for on-disk chunk {Hash}", h);
+			}
+
+			if (staleInPg.Count > 0)
+				await Metadata.DeleteChunksAsync(staleInPg, ct);
 
 			var payload = JsonSerializer.SerializeToUtf8Bytes(new { missing_hashes = missingHashes });
 			var meta = $$"""{"missing_count":{{missingHashes.Count}},"candidate_count":{{candidateHashes.Count}}}""";
@@ -420,6 +440,7 @@ public sealed class StoreServer : RpcServer
 			var stored = 0;
 			var received = 0;
 			var totalPushedSize = 0L;
+			var toRegister = new List<(string Hash, int Size)>();
 
 			while (offset < pushedBytes.Length)
 			{
@@ -439,8 +460,11 @@ public sealed class StoreServer : RpcServer
 				// Register in PG for EVERY pushed chunk, not only newly-written files: a body that
 				// already exists on disk but lacks a PG row would otherwise stay unregistered and
 				// later fail the session_chunks FK (#138). Idempotent (ON CONFLICT DO NOTHING).
-				await Metadata.RegisterChunkAsync(hash, chunkSize, ct);
+				toRegister.Add((hash, chunkSize));
 			}
+
+			if (toRegister.Count > 0)
+				await Metadata.RegisterChunksAsync(toRegister, ct);
 
 			var meta = $$"""{"stored":{{stored}},"received":{{received}}}""";
 			var metaBytes = Encoding.UTF8.GetBytes(meta);
@@ -494,7 +518,7 @@ public sealed class StoreServer : RpcServer
 			string modelPath        = root.TryGetProperty("model_path",        out var mp) ? (mp.GetString() ?? "") : "";
 
 			var chunks = new List<ChunkRef>();
-			var missing = new List<string>();
+			var missingFromDisk = new List<string>();
 			if (root.TryGetProperty("chunks", out var chunksEl) && chunksEl.ValueKind == JsonValueKind.Array)
 			{
 				foreach (var c in chunksEl.EnumerateArray())
@@ -503,7 +527,18 @@ public sealed class StoreServer : RpcServer
 					var hash = c.GetProperty("hash").GetString() ?? "";
 					var size = c.GetProperty("size").GetInt32();
 					chunks.Add(new ChunkRef(idx, hash, size));
-					if (!_chunkStore.HasChunk(hash) && !await Metadata.HasChunkAsync(hash, ct))
+					if (!_chunkStore.HasChunk(hash))
+						missingFromDisk.Add(hash);
+				}
+			}
+
+			var missing = new List<string>();
+			if (missingFromDisk.Count > 0)
+			{
+				var existingInPg = await Metadata.GetExistingChunkHashesAsync(missingFromDisk, ct);
+				foreach (var hash in missingFromDisk)
+				{
+					if (!existingInPg.Contains(hash))
 						missing.Add(hash);
 				}
 			}
@@ -829,14 +864,10 @@ public sealed class StoreServer : RpcServer
 			};
 			if (_metadata is not null)
 			{
-				var ids = await _metadata.GetRecentSessionIdsAsync(200, CancellationToken.None);
-				var list = new List<object>();
-				foreach (var id in ids)
-				{
-					var m = await _metadata.GetManifestAsync(id, CancellationToken.None);
-					if (m is not null)
-						list.Add(new { session_id = id, n_past = m.NPast, total_size = m.TotalSize });
-				}
+				var summaries = await _metadata.GetRecentSessionSummariesAsync(200, CancellationToken.None);
+				var list = new List<object>(summaries.Count);
+				foreach (var s in summaries)
+					list.Add(new { session_id = s.SessionId, n_past = s.NPast, total_size = s.TotalSize });
 				resp["sessions"] = list;
 			}
 			return Results.Json(resp);
