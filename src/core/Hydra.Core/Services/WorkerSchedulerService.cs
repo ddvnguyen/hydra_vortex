@@ -4173,7 +4173,7 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 			System.Text.Json.JsonSerializer.Serialize(item.Request));
 		_log.Information("decode_start Sid={Sid} Node={Node} Msgs={Msgs} LastMsg={Last} Streaming={Stream} NPast={N} MaxTokens={Mt} Slot={Slot}",
 			item.SessionId, w.Name, msgCount, lastMsg, item.IsStreaming, item.NPastAfter, mt, item.DecodeSlot);
-		EmitPartialTimeline(item, "decoding");
+		EmitTimeline(item, "decoding", isFinal: false);
 		if (item.IsStreaming)
 		{
 			// decode_ms is finalized in NotifyStreamComplete — the stream is still
@@ -5316,66 +5316,6 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 	private static string KvpValue(string v)
 		=> v.IndexOfAny([' ', '\t', '\r', '\n']) >= 0 ? $"\"{v}\"" : v;
 
-	/// <summary>
-	/// Emit the per-request phase timeline as a raw logfmt stderr line. Grafana's
-	/// timeline dashboard parses this line via extractFields — keep keys stable.
-	/// Phase values are per-phase durations (WorkItem.RecordPhase), so they sum
-	/// to ≈ total_ms and can be rendered as stacked bars.
-	/// </summary>
-	private void EmitPartialTimeline(WorkItem item, string status)
-	{
-		var node = item.PrefillWorker?.Name ?? item.DecodeWorker?.Name ?? "unknown";
-		var prefillNode = item.PrefillWorker != null ? NodeDisplayName(item.PrefillWorker.Name) : "-";
-		var decodeNode = item.DecodeWorker != null ? NodeDisplayName(item.DecodeWorker.Name) : "-";
-		var prefillModel = item.PrefillWorker != null
-			? (_health.GetNodeInfo(item.PrefillWorker.Name)?.CurrentModel ?? "")
-			: "";
-		var decodeModel = item.DecodeWorker != null
-			? (_health.GetNodeInfo(item.DecodeWorker.Name)?.CurrentModel ?? "")
-			: "";
-		// M-Perf.10: split save into rpc (engine→core) + store (core→Store)
-		// for the dashboard; keep save_kv_ms as the sum for back-compat.
-		var saveKvRpcMs = item.Phases.GetValueOrDefault("save_kv_rpc_ms");
-		var saveKvStoreMs = item.Phases.GetValueOrDefault("save_kv_store_ms");
-		var saveKvMs = saveKvRpcMs + saveKvStoreMs;
-		var modelLoadMs = item.Phases.GetValueOrDefault("model_load_ms");
-		// Resolved routing alias (AutoRouter's decision / TranslateModelAlias
-		// target) — distinct from prefill_model/decode_model (what's actually
-		// resident on the engine node). A mismatch is a fallback signal.
-		var requestModel = item.Request.GetValueOrDefault("model")?.ToString() ?? "";
-		Console.Error.WriteLine(
-			$"event=request_timeline timestamp_ms={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} " +
-			$"trace_id={item.TraceId} session_id={item.SessionId} " +
-			$"queue_wait_ms={item.Phases.GetValueOrDefault("queue_wait_ms")} node={node} " +
-			$"route_type={RouteLabel(item)} " +
-			$"prefill_node={KvpValue(prefillNode)} decode_node={KvpValue(decodeNode)} " +
-			$"prefill_model={prefillModel} decode_model={decodeModel} request_model={requestModel} " +
-			$"prefill_ms={item.Phases.GetValueOrDefault("prefill_ms")} " +
-			$"model_load_ms={modelLoadMs} " +
-			$"save_kv_ms={saveKvMs} " +
-			$"save_kv_rpc_ms={saveKvRpcMs} " +
-			$"save_kv_store_ms={saveKvStoreMs} " +
-			$"restore_kv_ms={item.Phases.GetValueOrDefault("restore_kv_ms")} " +
-			$"decode_ms={item.Phases.GetValueOrDefault("decode_ms")} " +
-			$"tokens_in={item.TokensIn} tokens_out={item.TokensOut} kv_bytes={item.KvBytes} " +
-			$"prefix_hit={(item.PrefixCacheHit ? "true" : "false")} " +
-			$"status={status}"
-		);
-		Log.Information("event=request_timeline timestamp_ms={TimestampMs} trace_id={TraceId} session_id={SessionId} queue_wait_ms={QueueWaitMs} node={Node} route_type={RouteType} prefill_node={PrefillNode} decode_node={DecodeNode} prefill_model={PrefillModel} decode_model={DecodeModel} request_model={RequestModel} prefill_ms={PrefillMs} model_load_ms={ModelLoadMs} save_kv_ms={SaveKvMs} save_kv_rpc_ms={SaveKvRpcMs} save_kv_store_ms={SaveKvStoreMs} restore_kv_ms={RestoreKvMs} decode_ms={DecodeMs} tokens_in={TokensIn} tokens_out={TokensOut} kv_bytes={KvBytes} prefix_hit={PrefixHit} status={Status}",
-			DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-			item.TraceId, item.SessionId,
-			item.Phases.GetValueOrDefault("queue_wait_ms"), node,
-			RouteLabel(item),
-			KvpValue(prefillNode), KvpValue(decodeNode),
-			prefillModel, decodeModel, requestModel,
-			item.Phases.GetValueOrDefault("prefill_ms"), modelLoadMs, saveKvMs,
-			saveKvRpcMs, saveKvStoreMs,
-			item.Phases.GetValueOrDefault("restore_kv_ms"),
-			item.Phases.GetValueOrDefault("decode_ms"),
-			item.TokensIn, item.TokensOut, item.KvBytes,
-			item.PrefixCacheHit ? "true" : "false", status);
-	}
-
 	/// <summary>Calculate workload-aware BUSY timeouts based on estimated token count.</summary>
 	/// <param name="estimatedTokens">Prompt token count from the request. Falls back to 10K if 0.</param>
 	/// <returns>(stuckTimeout, slowTimeout) in milliseconds.</returns>
@@ -5460,13 +5400,33 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 		return (stuckMs, slowMs);
 	}
 
-	private void EmitTimeline(WorkItem item, string status = "done")
+	/// <summary>
+	/// Emit the per-request phase timeline as a raw logfmt stderr line. Grafana's
+	/// timeline dashboard parses this line via extractFields — keep keys stable.
+	/// Phase values are per-phase durations (WorkItem.RecordPhase), so they sum
+	/// to ≈ total_ms and can be rendered as stacked bars.
+	/// </summary>
+	internal void EmitTimeline(
+		WorkItem item,
+		string status = "done",
+		bool isFinal = true,
+		TextWriter? stderr = null,
+		ILogger? logger = null)
 	{
+		var err = stderr ?? Console.Error;
+		var log = logger ?? Log.Logger;
 		var node = item.PrefillWorker?.Name ?? item.DecodeWorker?.Name ?? "unknown";
-		CoordinatorMetrics.RequestLatency.WithLabels(node, RouteLabel(item))
-			.Observe(item.Phases.GetValueOrDefault("total_ms") / 1000.0);
+		var routeType = RouteLabel(item);
+		var totalMs = item.Phases.GetValueOrDefault("total_ms");
+		if (isFinal)
+		{
+			CoordinatorMetrics.RequestLatency.WithLabels(node, routeType)
+				.Observe(totalMs / 1000.0);
+		}
 		var prefillNode = item.PrefillWorker != null ? NodeDisplayName(item.PrefillWorker.Name) : "-";
 		var decodeNode = item.DecodeWorker != null ? NodeDisplayName(item.DecodeWorker.Name) : "-";
+		var prefillNodeKvp = KvpValue(prefillNode);
+		var decodeNodeKvp = KvpValue(decodeNode);
 		var prefillModel = item.PrefillWorker != null
 			? (_health.GetNodeInfo(item.PrefillWorker.Name)?.CurrentModel ?? "")
 			: "";
@@ -5479,41 +5439,71 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 		var saveKvStoreMs = item.Phases.GetValueOrDefault("save_kv_store_ms");
 		var saveKvMs = saveKvRpcMs + saveKvStoreMs;
 		var modelLoadMs = item.Phases.GetValueOrDefault("model_load_ms");
+		var queueWaitMs = item.Phases.GetValueOrDefault("queue_wait_ms");
+		var prefillMs = item.Phases.GetValueOrDefault("prefill_ms");
+		var restoreKvMs = item.Phases.GetValueOrDefault("restore_kv_ms");
+		var decodeMs = item.Phases.GetValueOrDefault("decode_ms");
+		// Resolved routing alias (AutoRouter's decision / TranslateModelAlias
+		// target) — distinct from prefill_model/decode_model (what's actually
+		// resident on the engine node). A mismatch is a fallback signal.
 		var requestModel = item.Request.GetValueOrDefault("model")?.ToString() ?? "";
-		Console.Error.WriteLine(
-			$"event=request_timeline timestamp_ms={DateTimeOffset.UtcNow.ToUnixTimeMilliseconds()} " +
+		var timestampMs = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
+		var prefixHit = item.PrefixCacheHit ? "true" : "false";
+		var totalSegment = isFinal ? $"total_ms={totalMs} " : "";
+		err.WriteLine(
+			$"event=request_timeline timestamp_ms={timestampMs} " +
 			$"trace_id={item.TraceId} session_id={item.SessionId} " +
-			$"queue_wait_ms={item.Phases.GetValueOrDefault("queue_wait_ms")} node={node} " +
-			$"route_type={RouteLabel(item)} " +
-			$"prefill_node={KvpValue(prefillNode)} decode_node={KvpValue(decodeNode)} " +
+			$"queue_wait_ms={queueWaitMs} node={node} " +
+			$"route_type={routeType} " +
+			$"prefill_node={prefillNodeKvp} decode_node={decodeNodeKvp} " +
 			$"prefill_model={prefillModel} decode_model={decodeModel} request_model={requestModel} " +
-			$"prefill_ms={item.Phases.GetValueOrDefault("prefill_ms")} " +
+			$"prefill_ms={prefillMs} " +
 			$"model_load_ms={modelLoadMs} " +
 			$"save_kv_ms={saveKvMs} " +
 			$"save_kv_rpc_ms={saveKvRpcMs} " +
 			$"save_kv_store_ms={saveKvStoreMs} " +
-			$"restore_kv_ms={item.Phases.GetValueOrDefault("restore_kv_ms")} " +
-			$"decode_ms={item.Phases.GetValueOrDefault("decode_ms")} " +
-			$"total_ms={item.Phases.GetValueOrDefault("total_ms")} " +
+			$"restore_kv_ms={restoreKvMs} " +
+			$"decode_ms={decodeMs} " +
+			totalSegment +
 			$"tokens_in={item.TokensIn} tokens_out={item.TokensOut} kv_bytes={item.KvBytes} " +
-			$"prefix_hit={(item.PrefixCacheHit ? "true" : "false")} " +
+			$"prefix_hit={prefixHit} " +
 			$"status={status}"
 		);
-		Log.Information("event=request_timeline timestamp_ms={TimestampMs} trace_id={TraceId} session_id={SessionId} queue_wait_ms={QueueWaitMs} node={Node} route_type={RouteType} prefill_node={PrefillNode} decode_node={DecodeNode} prefill_model={PrefillModel} decode_model={DecodeModel} request_model={RequestModel} prefill_ms={PrefillMs} model_load_ms={ModelLoadMs} save_kv_ms={SaveKvMs} save_kv_rpc_ms={SaveKvRpcMs} save_kv_store_ms={SaveKvStoreMs} restore_kv_ms={RestoreKvMs} decode_ms={DecodeMs} total_ms={TotalMs} tokens_in={TokensIn} tokens_out={TokensOut} kv_bytes={KvBytes} prefix_hit={PrefixHit} status={Status}",
-			DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(),
-			item.TraceId, item.SessionId,
-			item.Phases.GetValueOrDefault("queue_wait_ms"), node,
-			RouteLabel(item),
-			KvpValue(prefillNode), KvpValue(decodeNode),
-			prefillModel, decodeModel, requestModel,
-			item.Phases.GetValueOrDefault("prefill_ms"), modelLoadMs, saveKvMs,
-			saveKvRpcMs, saveKvStoreMs,
-			item.Phases.GetValueOrDefault("restore_kv_ms"),
-			item.Phases.GetValueOrDefault("decode_ms"),
-			item.Phases.GetValueOrDefault("total_ms"),
-			item.TokensIn, item.TokensOut, item.KvBytes,
-			item.PrefixCacheHit ? "true" : "false",
-			status);
+		if (isFinal)
+		{
+			log.Information("event=request_timeline timestamp_ms={TimestampMs} trace_id={TraceId} session_id={SessionId} queue_wait_ms={QueueWaitMs} node={Node} route_type={RouteType} prefill_node={PrefillNode} decode_node={DecodeNode} prefill_model={PrefillModel} decode_model={DecodeModel} request_model={RequestModel} prefill_ms={PrefillMs} model_load_ms={ModelLoadMs} save_kv_ms={SaveKvMs} save_kv_rpc_ms={SaveKvRpcMs} save_kv_store_ms={SaveKvStoreMs} restore_kv_ms={RestoreKvMs} decode_ms={DecodeMs} total_ms={TotalMs} tokens_in={TokensIn} tokens_out={TokensOut} kv_bytes={KvBytes} prefix_hit={PrefixHit} status={Status}",
+				timestampMs,
+				item.TraceId, item.SessionId,
+				queueWaitMs, node,
+				routeType,
+				prefillNodeKvp, decodeNodeKvp,
+				prefillModel, decodeModel, requestModel,
+				prefillMs, modelLoadMs, saveKvMs,
+				saveKvRpcMs, saveKvStoreMs,
+				restoreKvMs,
+				decodeMs,
+				totalMs,
+				item.TokensIn, item.TokensOut, item.KvBytes,
+				prefixHit,
+				status);
+		}
+		else
+		{
+			log.Information("event=request_timeline timestamp_ms={TimestampMs} trace_id={TraceId} session_id={SessionId} queue_wait_ms={QueueWaitMs} node={Node} route_type={RouteType} prefill_node={PrefillNode} decode_node={DecodeNode} prefill_model={PrefillModel} decode_model={DecodeModel} request_model={RequestModel} prefill_ms={PrefillMs} model_load_ms={ModelLoadMs} save_kv_ms={SaveKvMs} save_kv_rpc_ms={SaveKvRpcMs} save_kv_store_ms={SaveKvStoreMs} restore_kv_ms={RestoreKvMs} decode_ms={DecodeMs} tokens_in={TokensIn} tokens_out={TokensOut} kv_bytes={KvBytes} prefix_hit={PrefixHit} status={Status}",
+				timestampMs,
+				item.TraceId, item.SessionId,
+				queueWaitMs, node,
+				routeType,
+				prefillNodeKvp, decodeNodeKvp,
+				prefillModel, decodeModel, requestModel,
+				prefillMs, modelLoadMs, saveKvMs,
+				saveKvRpcMs, saveKvStoreMs,
+				restoreKvMs,
+				decodeMs,
+				item.TokensIn, item.TokensOut, item.KvBytes,
+				prefixHit,
+				status);
+		}
 	}
 
 	// ── Core KV save helpers (shared by SaveKvAsync + eviction sites) ──

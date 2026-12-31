@@ -67,6 +67,7 @@ services:
       - ./grafana/dashboards/hydra-coordinator.json:/var/lib/grafana/dashboards/hydra-coordinator.json:ro
       - ./grafana/dashboards/hydra-timeline-bars.json:/var/lib/grafana/dashboards/hydra-timeline-bars.json:ro
       - ./grafana/dashboards/hydra-request-detail.json:/var/lib/grafana/dashboards/hydra-request-detail.json:ro
+      - ./grafana/alerting:/etc/grafana/provisioning/alerting:ro
       - grafana-data:/var/lib/grafana
     environment:
       - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/var/lib/grafana/dashboards/hydra-dashboard.json
@@ -76,6 +77,7 @@ services:
       - GF_PLUGINS_ALLOW_LOADING_UNSIGNED_PLUGINS=marcusolsson-dynamictext-panel
       - GF_RENDERING_SERVER_URL=http://localhost:28081/render
       - GF_RENDERING_CALLBACK_URL=http://localhost:3000/
+      - MULTICA_ALERT_WEBHOOK_URL=${MULTICA_ALERT_WEBHOOK_URL:-http://127.0.0.1:9/webhook-url-unset}
     depends_on:
       - prometheus
       - loki

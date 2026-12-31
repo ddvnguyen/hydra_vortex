@@ -1,0 +1,15 @@
+apiVersion: 1
+
+contactPoints:
+  - orgId: 1
+    name: infra-webhook
+    receivers:
+      - uid: infra-webhook-receiver
+        type: webhook
+        settings:
+          # Injected from host-only .env (mode 600); never commit the token URL.
+          # Targets the Multica autopilot webhook relay over the internal bridge
+          # (http://10.10.10.21:8080/api/webhooks/autopilots/<token>).
+          url: "${MULTICA_ALERT_WEBHOOK_URL}"
+          httpMethod: POST
+        disableResolveMessage: false
