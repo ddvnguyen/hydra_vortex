@@ -76,7 +76,23 @@ func (m *Manager) ResolveDigest(source, destination string) string {
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(string(data))
+	digest := strings.TrimSpace(string(data))
+	if digest == "" {
+		return ""
+	}
+	if source != "" {
+		m.mu.Lock()
+		if existing := m.pulledDigest[source]; existing != "" {
+			m.mu.Unlock()
+			return existing
+		}
+		if m.pulledDigest == nil {
+			m.pulledDigest = make(map[string]string)
+		}
+		m.pulledDigest[source] = digest
+		m.mu.Unlock()
+	}
+	return digest
 }
 
 // fileEntry is one regular-file entry inside a layer tar.
