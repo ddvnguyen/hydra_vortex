@@ -53,6 +53,9 @@ scrape_configs:
           - https://dsh-z.ddvnguyen.com
           - https://dsh-v.ddvnguyen.com
           - https://multica.ddvnguyen.com
+          # /health is served by app-live and /login by web-live (portal path routes, M-1296).
+          - https://multica.ddvnguyen.com/health
+          - https://multica.ddvnguyen.com/login
           - https://approve.ddvnguyen.com
           - https://komodo.ddvnguyen.com
           - https://vault.ddvnguyen.com
