@@ -1,169 +1,104 @@
-# Hydra
+# Hydra V2 (`hydra_vortex`)
 
-[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+**Zero-HTTP, Head-resident-KV distributed multi-GPU LLM inference system.** Hydra V2 coordinates heterogeneous CUDA GPUs (`sm_60` Tesla P100, `sm_86` RTX 3060, `sm_120` RTX 5060 Ti) behind a single OpenAI-compatible API — keeping KV caches resident on GPU Heads, eliminating internal HTTP hops, and running unmodified upstream inference engines (`libllama`, Strata, Basalt) via thin UDS + POSIX shared-memory adapters.
 
-**Distributed multi-GPU LLM inference system** — a custom `llama-engine` fork built
-on top of [llama.cpp](https://github.com/ggerganov/llama.cpp) with streaming KV
-state management and cross-GPU migration. Runs **Qwen 3.6** (Dense and MoE)
-across heterogeneous CUDA architectures — **sm_60, sm_86, and sm_120** — in a
-single unified inference pool.
+> **Looking for V1 design docs?** All Hydra V1 architecture, routing, Store, and milestone documents remain preserved in [`docs/`](docs/) (see [V1 Design Documents](#v1-design-documents-preserved)). For what V1 tried and what carries forward into V2, see [`docs/v1-epics-retrospective-for-v2.md`](docs/v1-epics-retrospective-for-v2.md).
 
-## Features
+---
 
-- **Distributed llama-engine (built on llama.cpp)** — custom C++ fork extending
-  llama.cpp with 3 streaming state endpoints (`GET/PUT /slots/{id}/state`,
-  `GET /slots/{id}/state/meta`) for live KV cache extraction and injection,
-  plus an engine RPC control plane (opcodes `0x40`–`0x46`).
-- **Multi-CUDA heterogeneous pooling** — sm_60 (Tesla P100) + sm_86 (RTX 3060)
-  + sm_120 (RTX 5060 Ti) all serve the same model pool. Each GPU is compiled
-  with its native arch flag; the coordinator routes transparently.
-- **Cross-GPU session migration** — KV cache state (~800 MB at 60-80K context)
-  moves between heterogeneous GPUs without re-prefill.
-- **COMBINED engine mode** — the same-host RTX 5060 Ti + RTX 3060 pair can act
-  as one logical engine: expert-split (MoE) or layer-split (Dense).
-- **P/D split (prefill/decode disaggregation)** — precise prefill on RTX,
-  quantized decode on P100, streamed KV state directly over binary RPC
-  (no disk round-trip).
-- **Qwen 3.6 Dense + MoE support** — serves Qwopus3.6-35B-A3B (Q3_K-mini on
-  host, Q5_K-balanced on P100) with MTP speculative decoding on RTX.
-- **Prompt-cache reuse** — recurrent/hybrid context checkpoints let follow-up
-  turns reuse cached KV instead of a full re-prefill.
-- **Content-addressed chunked dedup** — KV chunks are hashed and deduped at
-  the Store level, with prefix checkpoints for shared system prompts.
-- **Auto-routing** — a 4-step algorithm (warm affinity → candidate filtering
-  → hardware feasibility → swap-cost preference) picks the best model/worker
-  plan per request.
-- **OpenAI-compatible API** — drop-in `/v1/chat/completions`.
-- **Zero-copy I/O** — tmpfs-backed Store with `Socket.SendFileAsync`, no
-  S3/MinIO round-trip.
-- **Full observability** — Prometheus + Loki + Grafana + OpenTelemetry
-  tracing out of the box.
+## Why Hydra V2?
 
-## Architecture
+Hydra V1 proved heterogeneous multi-CUDA pooling and cross-GPU KV migration, but hit three structural bottlenecks:
+1. **Store-mediated KV bottleneck:** Moving 800 MB–2 GB KV blobs through `Hydra.Core` / Store on every turn saturated memory and network bandwidth.
+2. **Internal HTTP overhead:** Localhost HTTP/JSON/SSE hops between `Hydra.Head` and local engines added latency, serialization overhead, and fragile stream cancellation.
+3. **Custom fork maintenance rot:** Carrying dozens of custom patches on top of `llama.cpp` made upstream rebases costly for marginal gains.
 
-```
-                            ┌──────────────────────────────────────────┐
-                            │         Hydra Coordinator (C#)           │
-                            │         :9000 (HTTP) :9500 (RPC)         │
-                            └──────────────┬───────────────────────────┘
-                                           │
-              ┌────────────────────────────┼────────────────────────────┐
-              │                            │                            │
-     ┌────────▼────────┐         ┌────────▼────────┐         ┌────────▼────────┐
-     │   Hydra Head    │         │   Hydra Head    │         │   Hydra Head    │
-     │   (Go) per GPU  │         │   (Go) per GPU  │         │   (Go) per GPU  │
-     └────────┬────────┘         └────────┬────────┘         └────────┬────────┘
-              │                           │                           │
-     ┌────────▼────────┐         ┌────────▼────────┐         ┌────────▼────────┐
-     │ llama-engine    │         │ llama-engine    │         │ llama-engine    │
-     │ RTX 5060 Ti     │         │ RTX 3060        │         │ Tesla P100      │
-     │ sm_120 (CUDA13) │         │ sm_86  (CUDA13) │         │ sm_60  (CUDA12) │
-     │ :8080 :9503     │         │ :8081 :9504     │         │ :8086 :9502     │
-     └────────┬────────┘         └────────┬────────┘         └────────┬────────┘
-              │                           │                           │
-              └───────────────────────────┼───────────────────────────┘
-                                          │
-	                        ┌──────────────▼───────────────────────────┐
-                           │      Hydra Store (tmpfs-backed)          │
-                           │      Content-addressed chunked KV        │
-                           └──────────────────────────────────────────┘
+Hydra V2 solves all three with a DeepInfer-inspired redesign:
+
+| Layer | Hydra V1 (Legacy) | Hydra V2 (Current) |
+| :--- | :--- | :--- |
+| **Head ↔ Engine IPC** | Localhost HTTP/SSE to forked `llama-server` | **Unix Domain Sockets (UDS) binary framing + POSIX `shm`** (`engines/common/hydra_ipc.h`) |
+| **KV Cache Ownership** | Moved through / stored centrally at `Hydra.Core` Store | **Head-resident KV**; Core holds metadata-only `PrefixDirectory` + `CompatTuple` |
+| **Inference Engines** | Custom `llama.cpp` fork | **Thin out-of-tree adapters** over unmodified upstream `libllama`, **Strata**, and **Basalt** |
+| **P/D Split & Scheduling** | Symmetric routing; Store-mediated KV handoff | **Direct Head-to-Head `HKV-1` KV transfer**, Pull-Prefill + 2D-Push-Decode, adaptive drafting |
+| **Protocol Boundary** | Mixed HTTP/RPC across tiers | **HTTP strictly at the outer edge** (`Client ↔ Hydra.Core`); binary RPC / UDS+shm internally |
+
+---
+
+## Architecture (V2)
+
+```text
+                      OpenAI HTTP/SSE (Client Edge ONLY)
+                                      │
+                   ┌──────────────────▼──────────────────┐
+                   │          Hydra.Core (C#)            │
+                   │  OpenAI API · Tokenizer · Hashing   │
+                   │  PrefixDirectory (metadata-only)    │
+                   │  V2HeadRegistry · AffinityRouter    │
+                   │  V2SchedulerService                 │
+                   └──────────────────┬──────────────────┘
+                                      │ Binary TCP Control Plane
+                                      │ (HEAD_REGISTER / HEARTBEAT / EXEC / SLOT_EVICT)
+            ┌─────────────────────────┼─────────────────────────┐
+            │                         │                         │
+   ┌────────▼────────┐       ┌────────▼────────┐       ┌────────▼────────┐
+   │  Hydra Head     │       │  Hydra Head     │       │  Hydra Head     │
+   │  (Go) — GPU 0   │◄─────►│  (Go) — GPU 1   │◄─────►│  (Go) — P100 VM │
+   │  RTX 5060 Ti    │  P2P  │  RTX 3060       │  P2P  │  Tesla P100     │
+   │  sm_120         │ HKV-1 │  sm_86          │ HKV-1 │  sm_60          │
+   └────────┬────────┘       └────────┬────────┘       └────────┬────────┘
+            │ UDS + POSIX shm         │ UDS + POSIX shm         │ UDS + POSIX shm
+   ┌────────▼────────┐       ┌────────▼────────┐       ┌────────▼────────┐
+   │ Engine Adapter  │       │ Engine Adapter  │       │ Engine Adapter  │
+   │ llama-shim /    │       │ llama-shim /    │       │ llama-shim      │
+   │ Basalt / Strata │       │ Strata          │       │ (upstream       │
+   │ (Head-res. KV)  │       │ (Head-res. KV)  │       │  libllama)      │
+   └─────────────────┘       └─────────────────┘       └─────────────────┘
 ```
 
-**llama-engine** is a distributed C++ fork of [llama.cpp](https://github.com/ggerganov/llama.cpp)
-(`hydra-state-streaming` branch) — only `tools/server/server.cpp` is modified
-(~80 lines, 3 state endpoints). It adds streaming KV state extraction/injection
-and an engine RPC control plane for prefill, decode, and model identity tracking.
-Each GPU node runs its own `llama-engine` binary compiled with the native CUDA
-arch flag (`-arch sm_60`, `-arch sm_86`, `-arch sm_120`). The RTX pair can also
-act as one logical engine in COMBINED mode via ggml-RPC peer transport.
+### Core V2 Components
+* **`src/core/Hydra.Core/V2/` (C#):**
+  * `PrefixDirectory` & `BlockHashChain` — in-memory metadata-only prefix index keyed by `(CompatTuple, block_hash) → (head_id, slot_id, last_used_ts)`. Zero KV bytes ever touch `Hydra.Core`.
+  * `CompatTuple` — strict compatibility key `(engine_type, engine_version, model_quant_id, kv_quant_format, block_size)` preventing invalid KV reuse across mismatched engines or quants.
+  * `V2HeadRegistry`, `V2HeadControl`, `AffinityRouter`, `V2SchedulerService` — Head lifecycle, in-flight slot leases, longest-prefix affinity routing, and streamed `EXEC` dispatch.
+  * `IV2Tokenizer` / `VocabLlamaTokenizer` — central chat templating and tokenization at the coordinator edge.
+* **`src/head/` (Go):** Per-GPU node agent managing local engine processes, UDS+shm IPC, binary RPC control plane (`HEAD_REGISTER`, `HEAD_HEARTBEAT`, `EXEC`), and engine-readiness gating.
+* **`engines/` (C++):**
+  * `engines/common/hydra_ipc.h` — shared UDS binary framing + POSIX `shm` protocol header.
+  * `engines/llama-shim/` — thin C++ shim over unmodified upstream `libllama` with multi-slot KV reuse, recurrent-state snapshots, sampling parameters, and per-request abort.
 
-Hydra.Core is a single C# binary with an embedded coordinator, routing requests
-across three heterogeneous GPUs — RTX 5060 Ti + RTX 3060 (same host, containers)
-and a Tesla P100 (KVM VM) — via a Hydra Head (Go) node agent per GPU. KV state
-ops use binary RPC (StateGet/StatePut) directly to llama-engine's hydra RPC
-port; the 5060 Ti + 3060 pair can also act as one logical engine in COMBINED
-mode (expert-split or layer-split). See `PROJECT_STATUS.md` for the full
-diagram and `docs/architecture.md` for routing/session-lifecycle detail.
+---
 
-## Components
+## Roadmap & Current Status
 
-| Service      | Role                                                | Transport           |
-|--------------|-----------------------------------------------------|---------------------|
-| Hydra.Core   | KV storage + request routing + session mgmt         | HTTP + Binary RPC   |
-| Hydra Head   | Per-GPU node agent (process mgmt, OCI pull)         | HTTP                |
-| llama-engine | GPU inference (llama.cpp fork, +streaming KV state) | HTTP + Binary RPC   |
+| Phase | Scope | Status |
+| :--- | :--- | :--- |
+| **Phase 1 (POC-1)** | Zero-HTTP UDS+shm `llama-shim`, Head-resident KV, metadata-only `PrefixDirectory`, dual-Head live soak (`HYDR-9`) | **Passed & merged on `main`** |
+| **Phase 1.5 (Hardening & Multi-Engine)** | Head auto-reconnect, `SLOT_EVICT`/slot scaling, zero-HTTP OTLP (`HYDR-20`), `BasaltPipeAdapter` + multi-engine V2 routing (`HYDR-19`), RTX 5060 Ti Basalt shadow gate (`HYDR-21`) | **In progress** |
+| **Phase 2 (Cross-Backend `HKV-1` & P/D)** | `HKV-1` binary KV interchange codec, direct Head-to-Head P2P KV transfer, golden-prompt KL parity gate (`KL < 0.05`), Pull-Prefill / 2D-Push-Decode scheduler, concurrency-aware drafting | **Planned** |
 
-**llama-engine CUDA arch per node:**
+See [`PROJECT_STATUS.md`](PROJECT_STATUS.md) for live hardware measurements, gate results, and active milestones.
 
-| GPU            | Arch   | CUDA Toolkit | Role                          |
-|----------------|--------|--------------|-------------------------------|
-| RTX 5060 Ti    | sm_120 | 13.2         | Primary prefill + decode      |
-| RTX 3060       | sm_86  | 13.2         | COMBINED peer (expert-split)  |
-| Tesla P100     | sm_60  | 12.9         | Quantized decode (P100 VM)    |
+---
 
-**Model served:** Qwopus3.6-35B-A3B (Qwen 3.6 MoE, A3B active) —
-Q3_K-mini on host, Q5_K-balanced on P100.
+## Documentation
 
-## Milestones
+### Hydra V2 (Current Design)
+* [`docs/hydra-v2-architecture.md`](docs/hydra-v2-architecture.md) — Full V2 architecture: zero-HTTP UDS+shm IPC, Head-resident KV & `PrefixDirectory`, multi-engine adapters (`libllama` / Strata / Basalt), `HKV-1` cross-backend KV handoff, and asymmetric P/D scheduling.
+* [`docs/v1-epics-retrospective-for-v2.md`](docs/v1-epics-retrospective-for-v2.md) — Retrospective of paused V1 rewrite epics (`epic/470`, `epic/591`, `epic/697`, `epic/787`, `epic/811`) and the concrete engineering invariants carried forward into V2.
+* [`docs/poc1-p100-rig-manifest.md`](docs/poc1-p100-rig-manifest.md) — Pinned POC-1 P100 rig build and runtime manifest (`HYDR-13`).
 
-| MS           | Scope                                                          | Status  |
-|--------------|----------------------------------------------------------------|---------|
-| M0–M2        | llama.cpp fork + Store + Coordinator + routing + chunked dedup | ✅     |
-| M-Perf       | Heterogeneous perf: spec-decode → P/D streaming → pipeline     | ✅     |
-| Llama-Engine | **P/D split mix-quant** (RTX precise prefill / P100 decode)    | ▶ now  |
-| M3–M5        | Persistence, model mgmt & multi-modal, LLM obs & agentic       | next    |
+### V1 Design Documents (Preserved)
+All original V1 design, protocol, and operations documents remain in [`docs/`](docs/) for historical reference and active V1 fallback paths:
+* [`docs/architecture.md`](docs/architecture.md) & [`docs/diagrams.md`](docs/diagrams.md) — V1 coordinator, Store, and routing architecture.
+* [`docs/distributed-engine-vision.md`](docs/distributed-engine-vision.md) & [`docs/kv-dag-architecture.md`](docs/kv-dag-architecture.md) — V1 distributed engine & content-addressed KV DAG design.
+* [`docs/combined-engine-mode.md`](docs/combined-engine-mode.md) & [`docs/combined-reservation-design.md`](docs/combined-reservation-design.md) — V1 dual-GPU COMBINED mode (expert-split & layer-split).
+* [`docs/hydra-head.md`](docs/hydra-head.md) & [`docs/store-redesign.md`](docs/store-redesign.md) — V1 Hydra Head and tmpfs-backed Store design.
+* [`docs/RUNBOOK.md`](docs/RUNBOOK.md), [`docs/PORTS_AND_ENV.md`](docs/PORTS_AND_ENV.md), [`docs/monitoring-observability.md`](docs/monitoring-observability.md) — Operational runbooks, port map, and Prometheus/Loki/Grafana/OTel setup.
+* [`specs/rpc-protocol.md`](specs/rpc-protocol.md) — Binary RPC wire protocol specification.
 
-See `PROJECT_STATUS.md` for the full milestone table, sub-phase breakdown, and
-current implementation status — it's the single source of truth for project
-state and is kept in sync with every merged PR.
-
-## Verified Facts
-- ✅ Cross-GPU save/restore works (cache_n=2964)
-- ✅ Prompt-cache reuse works (fixed via fork patch; follow-up turns reuse cached KV)
-- ✅ Multi-CUDA architecture: sm_60 (P100) + sm_86 (RTX 3060) + sm_120 (RTX 5060 Ti) all serve the same model
-- ✅ Qwen 3.6 MoE (Qwopus3.6-35B-A3B) serving with MTP speculative decoding on RTX
-- ⚠️ `n_tokens` must be `> n_past` or the KV cache is nuked — coordinator guards this
-- 📊 RTX 5060 Ti decode: ~200 tok/s · RTX 3060 decode: ~60 tok/s
-- 📊 P100 prefill: 110 tok/s, decode: 28 tok/s
-- 📊 KV state at 60-80K context: ~800 MB
-
-## Quick Start
-```bash
-hydra-core                     # single binary, starts on :9000 + :9500
-curl localhost:9000/v1/chat/completions -d '{"messages":[...]}'
-```
-
-## Docs
-- `PROJECT_STATUS.md` — architecture, milestones, current implementation status
-- `docs/architecture.md` — routing, run modes, session lifecycle, llama.cpp fork detail
-- `docs/milestone-{0,1,2}.md` — detailed task breakdowns
-- `specs/` — protocol, service contracts, data models, OpenAPI
-- `specs/rpc-protocol.md` — binary wire format for engine control plane + state ops
+---
 
 ## License
 
-Hydra is free and open source under the **GNU Affero General Public License v3.0
-(AGPL-3.0)** — see [LICENSE](LICENSE).
-
-You are free to use, study, modify, and redistribute Hydra. In return, the AGPL
-requires that **if you run a modified version of Hydra and offer it to others
-over a network, you must make your modified source available to those users**
-(AGPL §13). This keeps improvements to Hydra open for everyone and prevents
-closed-source forks of a network service.
-
-Third-party dependency licenses are documented in
-[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
-
-### Copyright
-
-Copyright © 2026 ddvnguyen. "Hydra" and its design are the work of the original
-author. Contributions are welcome under the project license; contributors retain
-copyright to their contributions while licensing them under AGPL-3.0 to the
-project.
-
-### Commercial licensing
-
-The AGPL-3.0 is not suitable for every organization (some cannot use AGPL
-software, or wish to build a proprietary/closed-source product on top of Hydra).
-A separate **commercial license** can be made available for those cases. Contact
-the author (ddvnguyen@gmail.com) to discuss commercial terms.
+AGPL-3.0 — see [`LICENSE`](LICENSE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md).
