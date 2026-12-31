@@ -898,3 +898,9 @@ The STATE_PUT RPC now returns model identity and a validation flag (`model_match
 - If magic bytes don't match: close connection immediately
 - If payload_len exceeds configured max: respond with ERROR, close
 - Network errors: client retries with exponential backoff (3 attempts)
+
+## HYDR-19 (Phase 1.5-2) additions
+
+- HEAD_REGISTER (0x50) keeps the 32-byte fixed `HeadRegisterPayload` layout; optional capability manifest (engine, engine_version, model_alias, weights_id, kv_quant, max_slots, capabilities) is carried in the request trace field as JSON, defaulting to `llama-shim` when absent.
+- BasaltPipeAdapter drives `basalt --serve` over native stdio: INFO/READY handshake, stderr drain, PROMPT/PROMPTI + PMATCH + BGEN/BT/BDONE/PFREE + BSTOP, solo GEN/GENT fallback, CONV telemetry.
+- V2SchedulerService/AffinityRouter now resolve per-model `CompatTuple` from registered Head manifests instead of a single static template.
