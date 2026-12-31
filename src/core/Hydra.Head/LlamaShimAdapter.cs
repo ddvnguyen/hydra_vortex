@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Runtime.CompilerServices;
@@ -147,23 +148,39 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
 
         // Token frames: [u32 frameLen][28B TokenEventPayload + text bytes], 0 = EOS.
         // The shim closes without the zero frame when a decode fails, so EOF here throws.
+        // EngineToken.Text slices a pooled buffer valid only until the next iteration;
+        // callers must copy it before advancing the enumerator.
         var lenBuf = new byte[4];
-        while (true)
+        var frame = ArrayPool<byte>.Shared.Rent(256);
+        try
         {
-            await ReadExactAsync(socket, lenBuf, ct);
-            uint frameLen = BitConverter.ToUInt32(lenBuf);
-            if (frameLen == 0) break;
-            if (frameLen < HydraV2Abi.TokenEventSize)
-                throw new InvalidDataException($"shim token frame too short: {frameLen}");
+            while (true)
+            {
+                await ReadExactAsync(socket, lenBuf, ct);
+                uint frameLen = BitConverter.ToUInt32(lenBuf);
+                if (frameLen == 0) break;
+                if (frameLen < HydraV2Abi.TokenEventSize)
+                    throw new InvalidDataException($"shim token frame too short: {frameLen}");
 
-            var frame = new byte[frameLen];
-            await ReadExactAsync(socket, frame, ct);
-            var receivedAt = Stopwatch.GetTimestamp();
-            var tokenEvent = HydraV2Codec.ReadTokenEvent(frame.AsSpan(0, HydraV2Abi.TokenEventSize));
-            if (TokenTimestamps is not null)
-                lock (TokenTimestamps) TokenTimestamps.WriteLine($"{request.PromptHash} {tokenIndex + 1} {receivedAt}");
-            tokenIndex++;
-            yield return new EngineToken(tokenEvent, frame.AsMemory(HydraV2Abi.TokenEventSize));
+                int len = checked((int)frameLen);
+                if (len > frame.Length)
+                {
+                    var next = ArrayPool<byte>.Shared.Rent(len);
+                    ArrayPool<byte>.Shared.Return(frame);
+                    frame = next;
+                }
+                await ReadExactAsync(socket, frame.AsMemory(0, len), ct);
+                var receivedAt = Stopwatch.GetTimestamp();
+                var tokenEvent = HydraV2Codec.ReadTokenEvent(frame.AsSpan(0, HydraV2Abi.TokenEventSize));
+                if (TokenTimestamps is not null)
+                    lock (TokenTimestamps) TokenTimestamps.WriteLine($"{request.PromptHash} {tokenIndex + 1} {receivedAt}");
+                tokenIndex++;
+                yield return new EngineToken(tokenEvent, frame.AsMemory(HydraV2Abi.TokenEventSize, len - HydraV2Abi.TokenEventSize));
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(frame);
         }
     }
 
@@ -229,13 +246,13 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
         }
     }
 
-    private static async Task ReadExactAsync(Socket s, byte[] buf, CancellationToken ct)
+    private static async Task ReadExactAsync(Socket s, Memory<byte> buf, CancellationToken ct)
     {
         int total = 0;
         while (total < buf.Length)
         {
             ct.ThrowIfCancellationRequested();
-            int n = await s.ReceiveAsync(buf.AsMemory(total), SocketFlags.None, ct);
+            int n = await s.ReceiveAsync(buf.Slice(total), SocketFlags.None, ct);
             if (n <= 0) throw new EndOfStreamException("shim closed connection");
             total += n;
         }
