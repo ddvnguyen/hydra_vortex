@@ -51,4 +51,27 @@ public sealed class CompatTupleTests
         Assert.Equal("strata|abi2|Qwen3.5-9B-Q4_K_M.gguf|Q4_K_M|128", rebound.Key);
         Assert.Equal(tuple.HashSeed, rebound.HashSeed); // same prompt hashes across engines
     }
+
+    [Fact]
+    public void Key_And_HashSeed_Are_Cached_References()
+    {
+        var tuple = CompatTuple.Create("strata", "abi1", "Qwen3.5-9B-Q4_K_M.gguf", "Q4_K_M");
+        Assert.Same(tuple.Key, tuple.Key);
+        Assert.Same(tuple.HashSeed, tuple.HashSeed);
+    }
+
+    [Fact]
+    public void WithEngine_Returns_Same_Instance_When_Engine_And_Version_Match_Ordinally()
+    {
+        var tuple = V2Fixtures.Template("llama-shim");
+        Assert.Same(tuple, tuple.WithEngine("llama-shim", "abi1"));
+
+        var differentCase = tuple.WithEngine("LLAMA-SHIM", "abi1");
+        Assert.NotSame(tuple, differentCase);
+        Assert.Equal("LLAMA-SHIM", differentCase.Engine);
+
+        var differentVersion = tuple.WithEngine("llama-shim", "abi2");
+        Assert.NotSame(tuple, differentVersion);
+        Assert.Equal("abi2", differentVersion.Version);
+    }
 }
