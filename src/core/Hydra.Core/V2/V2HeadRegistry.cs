@@ -49,14 +49,15 @@ public sealed class V2HeadRegistry
         }
     }
 
-    public void Heartbeat(string id, int freeSlots, bool healthy)
+    public bool Heartbeat(string id, int freeSlots, bool healthy)
     {
         lock (_gate)
         {
-            if (!_heads.TryGetValue(id, out var s)) return;
+            if (!_heads.TryGetValue(id, out var s)) return false;
             s.Info = s.Info with { Healthy = healthy };
             s.Capacity = freeSlots + s.InFlight;
             s.LastSeen = Environment.TickCount64;
+            return true;
         }
     }
 

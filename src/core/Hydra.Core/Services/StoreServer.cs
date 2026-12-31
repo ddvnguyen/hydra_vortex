@@ -779,9 +779,16 @@ public sealed class StoreServer : RpcServer
 				return;
 			}
 
-			// Heartbeat() is a no-op for an unknown id: a head whose register
-			// frame was lost simply stays invisible until it re-registers.
-			_headRegistry.Heartbeat(key, (int)Math.Min(hb.FreeSlots, (ulong)int.MaxValue), healthy: true);
+			// Heartbeat() returns false when the id is unknown: Core restarted
+			// (fresh registry) or dropped the registration. Surface NotFound so
+			// the Head can cleanly reconnect and re-register.
+			var known = _headRegistry.Heartbeat(key, (int)Math.Min(hb.FreeSlots, (ulong)int.MaxValue), healthy: true);
+			if (!known)
+			{
+				await WriteResponseHeaderAsync(writer, (byte)StatusCode.NotFound, 0, 0, ct);
+				StoreMetrics.OpsTotal.WithLabels("head_heartbeat").Inc();
+				return;
+			}
 
 			await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, 0, 0, ct);
 

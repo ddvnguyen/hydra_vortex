@@ -69,6 +69,29 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
 
     /// <summary>ENGINE_INFO round trip. The shim answers it outside the engine lock,
     /// so a long decode does not make a live engine look dead.</summary>
+    public async Task<int> GetSlotsAsync(CancellationToken ct)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            timeout.CancelAfter(TimeSpan.FromSeconds(3));
+            using var probe = await ConnectSocketAsync(timeout.Token);
+            var buf = new byte[Protocol.REQUEST_HEADER_SIZE];
+            Protocol.WriteRequest(buf, Protocol.CreateRequestHeader(OpCode.EngineInfo, 0, 0, 0));
+            await SendAllAsync(probe, buf, timeout.Token);
+            var resp = new byte[Protocol.RESPONSE_HEADER_SIZE];
+            await ReadExactAsync(probe, resp, timeout.Token);
+            var r = Protocol.ReadResponse(resp);
+            if (r.Status != (byte)StatusCode.Ok || r.MetaLen == 0) return 4;
+            var meta = await ReadStringAsync(probe, (int)r.MetaLen, timeout.Token);
+            using var doc = JsonDocument.Parse(meta);
+            if (doc.RootElement.TryGetProperty("slots", out var s) && s.ValueKind == JsonValueKind.Number)
+                return Math.Max(1, s.GetInt32());
+        }
+        catch { }
+        return 4;
+    }
+
     public async Task<bool> ProbeAsync(CancellationToken ct)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -140,9 +163,14 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
         using (var meta = JsonDocument.Parse(await ReadStringAsync(socket, (int)resp.MetaLen, ct)))
         {
             if (onAccepted is not null)
+            {
+                var evictedSlot = meta.RootElement.TryGetProperty("evicted_slot", out var es) && es.ValueKind == JsonValueKind.Number
+                    ? es.GetInt32() : -1;
                 await onAccepted(new EngineExecInfo(
                     meta.RootElement.GetProperty("slot_id").GetInt32(),
-                    meta.RootElement.GetProperty("cached_tokens").GetInt32()));
+                    meta.RootElement.GetProperty("cached_tokens").GetInt32(),
+                    evictedSlot));
+            }
         }
 
         // Token frames: [u32 frameLen][28B TokenEventPayload + text bytes], 0 = EOS.
@@ -191,6 +219,28 @@ public sealed class LlamaShimAdapter : ITokenTraceAdapter
         catch (Exception ex)
         {
             Console.WriteLine($"[LlamaShimAdapter] ABORT send failed: {ex.Message}");
+        }
+    }
+
+    public async Task EvictSlotAsync(int slotId, CancellationToken ct)
+    {
+        if (!_healthy) return;
+        try
+        {
+            using var socket = await ConnectSocketAsync(ct);
+            var payload = new byte[HydraV2Abi.SlotEvictSize];
+            HydraV2Codec.WriteSlotEvict(payload, new SlotEvictPayload((ulong)slotId, 0, 1));
+            var header = Protocol.CreateRequestHeader(OpCode.SlotEvict, 0, (ulong)payload.Length, 0);
+            var buf = new byte[Protocol.REQUEST_HEADER_SIZE + payload.Length];
+            Protocol.WriteRequest(buf.AsSpan(0, Protocol.REQUEST_HEADER_SIZE), header);
+            payload.CopyTo(buf, Protocol.REQUEST_HEADER_SIZE);
+            await SendAllAsync(socket, buf, ct);
+            var resp = new byte[Protocol.RESPONSE_HEADER_SIZE];
+            await ReadExactAsync(socket, resp, ct);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[LlamaShimAdapter] SLOT_EVICT send failed: {ex.Message}");
         }
     }
 

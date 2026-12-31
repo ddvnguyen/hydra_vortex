@@ -184,7 +184,7 @@ struct Slot {
     std::vector<Checkpoint>  ckpts;    // ascending by n
     uint64_t last_used = 0;
 };
-struct SlotPlan { int slot; size_t n_cached; };
+struct SlotPlan { int slot; size_t n_cached; int evicted_slot; };
 
 static constexpr size_t kBlockTokens     = 128;   // Hydra.Core BlockHashChain.TokensPerBlock
 static constexpr size_t kCheckpointEvery = 1024;
@@ -245,7 +245,12 @@ static SlotPlan slot_acquire(const std::vector<llama_token> & prompt) {
     const int id = reuse ? best : lru;
     Slot & s = g_slots[size_t(id)];
     s.last_used = ++g_use_counter;
-    if (!reuse) { slot_clear(id); return {id, 0}; }
+    if (!reuse) {
+        const bool occupied = !g_slots[size_t(id)].tokens.empty();
+        const int evicted = occupied ? id : -1;
+        slot_clear(id);
+        return {id, 0, evicted};
+    }
 
     if (best_n < s.tokens.size()) {
         bool ok = true;
@@ -259,13 +264,15 @@ static SlotPlan slot_acquire(const std::vector<llama_token> & prompt) {
         ok = ok && llama_memory_seq_rm(llama_get_memory(g_ctx), id, llama_pos(best_n), -1);
         if (!ok) {
             fprintf(stderr, "[shim] slot %d rollback to %zu failed, cold prefill\n", id, best_n);
+            const bool occupied2 = !g_slots[size_t(id)].tokens.empty();
+            const int evicted2 = occupied2 ? id : -1;
             slot_clear(id);
-            return {id, 0};
+            return {id, 0, evicted2};
         }
         s.tokens.resize(best_n);
         while (!s.ckpts.empty() && s.ckpts.back().n > best_n) s.ckpts.pop_back();
     }
-    return {id, best_n};
+    return {id, best_n, -1};
 }
 
 // Decode `n` tokens onto a slot; logits are produced for the last one only.
@@ -414,9 +421,10 @@ static void handle_client(int client_fd) {
         if (trace_len && !read_exact(client_fd, trace.data(), trace_len)) break;
 
         if (op == 0x41) { // ENGINE_INFO
-            std::string meta = R"({"engine":"llama-shim","abi":1,"model_loaded":)";
-            meta += (g_model ? "true" : "false");
-            meta += "}";
+            char meta_buf[256];
+            snprintf(meta_buf, sizeof(meta_buf), R"({"engine":"llama-shim","abi":1,"model_loaded":%s,"slots":%zu})",
+                     (g_model ? "true" : "false"), g_slots.size());
+            std::string meta = meta_buf;
             uint8_t rh[12];
             rh[0] = 0; // Ok
             uint32_t meta_len = (uint32_t)meta.size();
@@ -499,8 +507,8 @@ static void handle_client(int client_fd) {
             std::lock_guard<std::mutex> lock(g_engine_mutex);
             const SlotPlan plan = slot_acquire(prompt_tokens);
             char meta[128];
-            snprintf(meta, sizeof(meta), R"({"slot_id":%d,"prompt_tokens":%zu,"cached_tokens":%zu})",
-                     plan.slot, prompt_tokens.size(), plan.n_cached);
+            snprintf(meta, sizeof(meta), R"({"slot_id":%d,"prompt_tokens":%zu,"cached_tokens":%zu,"evicted_slot":%d})",
+                     plan.slot, prompt_tokens.size(), plan.n_cached, plan.evicted_slot);
             if (!write_response(client_fd, 0, meta)) break;
             // A failed stream has no in-band error frame; close so the client
             // sees a truncated stream instead of a clean end.
@@ -523,7 +531,22 @@ static void handle_client(int client_fd) {
             continue;
         }
 
-        if (op == 0x56) { // SLOT_EVICT — acknowledged but no slot tracking in shim
+        if (op == 0x56) { // SLOT_EVICT
+            if (payload_len < 17) {
+                uint8_t rh[12] = {5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // BadRequest
+                write_all(client_fd, rh, sizeof(rh));
+                continue;
+            }
+            uint64_t slot_id = get_u64(payload.data());
+            if (slot_id >= g_slots.size()) {
+                uint8_t rh[12] = {5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0}; // BadRequest
+                write_all(client_fd, rh, sizeof(rh));
+                continue;
+            }
+            {
+                std::lock_guard<std::mutex> lock(g_engine_mutex);
+                slot_clear((int)slot_id);
+            }
             uint8_t rh[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             write_all(client_fd, rh, sizeof(rh));
             continue;
