@@ -986,3 +986,189 @@ public sealed class MergedDecodeModelAliasTests
             WorkerSchedulerService.ResolveMergedDecodeModelAlias(item, worker));
     }
 }
+
+[CollectionDefinition("TimelineLogging", DisableParallelization = true)]
+public sealed class TimelineLoggingCollection;
+
+[Collection("TimelineLogging")]
+public sealed class EmitTimelineTests
+{
+    private sealed class CapturingLogSink : Serilog.Core.ILogEventSink
+    {
+        public List<Serilog.Events.LogEvent> Events { get; } = [];
+        public void Emit(Serilog.Events.LogEvent logEvent) => Events.Add(logEvent);
+    }
+
+    private sealed class StubHealthMonitor(Dictionary<string, NodeInfo> nodes) : IHealthMonitorService
+    {
+        public Task StartAsync(CancellationToken ct) => Task.CompletedTask;
+        public Task StopAsync(CancellationToken ct) => Task.CompletedTask;
+        public bool IsHealthy(string nodeName) => true;
+        public bool IsStoreHealthy => true;
+        public int? GetIdleSlot(string nodeName) => null;
+        public NodeInfo? GetNodeInfo(string nodeName) => nodes.GetValueOrDefault(nodeName);
+        public Dictionary<string, object> GetHealthSummary() => new();
+        public void UpdateNodeModelIdentity(string nodeName, string modelAlias, string tokenizer, string modelName, string modelQuant, uint modelCapabilities) { }
+        public void MarkHealthy(string nodeName) { }
+        public event Action? HealthyChanged { add { } remove { } }
+    }
+
+    private static WorkerSchedulerService MakeScheduler(CoordinatorConfig cfg, IHealthMonitorService health)
+    {
+        var ledger = new SessionLedger();
+        var tracker = new WorkerTracker();
+        foreach (var w in cfg.Workers) tracker.InitWorker(w.Name);
+        var proxy = new CompletionProxyService();
+        var sp = new ServiceCollection().BuildServiceProvider();
+        return new WorkerSchedulerService(cfg, ledger, tracker, proxy, health, null, sp, Serilog.Log.Logger);
+    }
+
+    private static (string stderrLine, Serilog.Events.LogEvent logEvent) CaptureEmit(
+        WorkerSchedulerService scheduler,
+        WorkItem item,
+        string? status,
+        bool? isFinal)
+    {
+        var sink = new CapturingLogSink();
+        var origErr = Console.Error;
+        var origLogger = Serilog.Log.Logger;
+        var sw = new StringWriter();
+        try
+        {
+            Console.SetError(sw);
+            Serilog.Log.Logger = new Serilog.LoggerConfiguration()
+                .MinimumLevel.Information()
+                .WriteTo.Sink(sink)
+                .CreateLogger();
+
+            if (status is null && isFinal is null)
+                scheduler.EmitTimeline(item);
+            else if (isFinal is null)
+                scheduler.EmitTimeline(item, status!);
+            else
+                scheduler.EmitTimeline(item, status ?? "done", isFinal.Value);
+        }
+        finally
+        {
+            Console.SetError(origErr);
+            Serilog.Log.Logger = origLogger;
+        }
+
+        var lines = sw.ToString()
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Where(l => l.Contains($"trace_id={item.TraceId}", StringComparison.Ordinal))
+            .ToList();
+        Assert.Single(lines);
+
+        var matchingEvents = sink.Events
+            .Where(e => e.Properties.TryGetValue("TraceId", out var prop)
+                && prop is Serilog.Events.ScalarValue sv
+                && Equals(sv.Value, item.TraceId))
+            .ToList();
+        Assert.Single(matchingEvents);
+
+        return (lines[0], matchingEvents[0]);
+    }
+
+    [Fact]
+    public void EmitTimeline_Final_WritesTotalMs_SerilogProperties_And_RecordsLatencyMetric()
+    {
+        var prefillWorker = new WorkerConfig { Name = "rtx", DisplayName = "RTX 5060 Ti", Host = "localhost", RpcPort = 9601, LlamaUrl = "http://localhost:8080", WorkerType = 3, Slots = 2 };
+        var decodeWorker = new WorkerConfig { Name = "p100", DisplayName = "Tesla P100", Host = "localhost", RpcPort = 9602, LlamaUrl = "http://p100:8086", WorkerType = 2, Slots = 1 };
+        var cfg = new CoordinatorConfig { Workers = [prefillWorker, decodeWorker] };
+        var health = new StubHealthMonitor(new Dictionary<string, NodeInfo>
+        {
+            ["rtx"] = new() { NodeName = "rtx", CurrentModel = "qwen3.6-35B-mini" },
+            ["p100"] = new() { NodeName = "p100", CurrentModel = "qwen3.6-35B-balanced" },
+        });
+        var scheduler = MakeScheduler(cfg, health);
+
+        var routeType = $"timeline_final_{Guid.NewGuid():N}";
+        var item = new WorkItem(
+            new Dictionary<string, object> { ["model"] = "moe-35b-pd" },
+            [],
+            "sess_final_1",
+            $"trace_final_{Guid.NewGuid():N}",
+            null,
+            100,
+            250)
+        {
+            PrefillWorker = prefillWorker,
+            DecodeWorker = decodeWorker,
+            RouteType = routeType,
+            TokensIn = 512,
+            TokensOut = 128,
+            KvBytes = 4096,
+            PrefixCacheHit = true,
+        };
+        item.Phases["queue_wait_ms"] = 5;
+        item.Phases["prefill_ms"] = 120;
+        item.Phases["model_load_ms"] = 10;
+        item.Phases["save_kv_rpc_ms"] = 15;
+        item.Phases["save_kv_store_ms"] = 25;
+        item.Phases["restore_kv_ms"] = 30;
+        item.Phases["decode_ms"] = 600;
+        item.Phases["total_ms"] = 805;
+
+        var beforeCount = CoordinatorMetrics.RequestLatency.WithLabels("rtx", routeType).Count;
+        var (line, logEvent) = CaptureEmit(scheduler, item, status: null, isFinal: null);
+        var afterCount = CoordinatorMetrics.RequestLatency.WithLabels("rtx", routeType).Count;
+
+        Assert.Equal(beforeCount + 1, afterCount);
+        Assert.DoesNotContain("  ", line);
+        Assert.Contains($"trace_id={item.TraceId} session_id=sess_final_1 queue_wait_ms=5 node=rtx route_type={routeType} prefill_node=\"RTX 5060 Ti\" decode_node=\"Tesla P100\" prefill_model=qwen3.6-35B-mini decode_model=qwen3.6-35B-balanced request_model=moe-35b-pd prefill_ms=120 model_load_ms=10 save_kv_ms=40 save_kv_rpc_ms=15 save_kv_store_ms=25 restore_kv_ms=30 decode_ms=600 total_ms=805 tokens_in=512 tokens_out=128 kv_bytes=4096 prefix_hit=true status=done", line);
+
+        Assert.Contains("total_ms={TotalMs}", logEvent.MessageTemplate.Text);
+        Assert.Equal(805L, ((Serilog.Events.ScalarValue)logEvent.Properties["TotalMs"]).Value);
+        Assert.Equal(40L, ((Serilog.Events.ScalarValue)logEvent.Properties["SaveKvMs"]).Value);
+        Assert.Equal("done", ((Serilog.Events.ScalarValue)logEvent.Properties["Status"]).Value);
+        Assert.Equal("true", ((Serilog.Events.ScalarValue)logEvent.Properties["PrefixHit"]).Value);
+        var ts = ((Serilog.Events.ScalarValue)logEvent.Properties["TimestampMs"]).Value;
+        Assert.Contains($"timestamp_ms={ts} ", line);
+    }
+
+    [Fact]
+    public void EmitTimeline_Partial_OmitsTotalMs_WithoutDoubleSpaces_And_SkipsLatencyMetric()
+    {
+        var cfg = new CoordinatorConfig { Workers = [] };
+        var health = new StubHealthMonitor(new Dictionary<string, NodeInfo>());
+        var scheduler = MakeScheduler(cfg, health);
+
+        var routeType = $"timeline_partial_{Guid.NewGuid():N}";
+        var item = new WorkItem(
+            new Dictionary<string, object>(), // missing model key -> ""
+            [],
+            "sess_partial_1",
+            $"trace_partial_{Guid.NewGuid():N}",
+            null,
+            50,
+            100)
+        {
+            PrefillWorker = null,
+            DecodeWorker = null,
+            RouteType = routeType,
+            TokensIn = 64,
+            TokensOut = 0,
+            KvBytes = 0,
+            PrefixCacheHit = false,
+        };
+        item.Phases["queue_wait_ms"] = 2;
+        item.Phases["prefill_ms"] = 45;
+        item.Phases["decode_ms"] = 0;
+        item.Phases["total_ms"] = 999; // must be ignored when isFinal: false
+
+        var beforeCount = CoordinatorMetrics.RequestLatency.WithLabels("unknown", routeType).Count;
+        var (line, logEvent) = CaptureEmit(scheduler, item, status: "decoding", isFinal: false);
+        var afterCount = CoordinatorMetrics.RequestLatency.WithLabels("unknown", routeType).Count;
+
+        Assert.Equal(beforeCount, afterCount);
+        Assert.DoesNotContain("total_ms=", line);
+        Assert.DoesNotContain("  ", line);
+        Assert.Contains($"trace_id={item.TraceId} session_id=sess_partial_1 queue_wait_ms=2 node=unknown route_type={routeType} prefill_node=- decode_node=- prefill_model= decode_model= request_model= prefill_ms=45 model_load_ms=0 save_kv_ms=0 save_kv_rpc_ms=0 save_kv_store_ms=0 restore_kv_ms=0 decode_ms=0 tokens_in=64 tokens_out=0 kv_bytes=0 prefix_hit=false status=decoding", line);
+
+        Assert.DoesNotContain("total_ms={TotalMs}", logEvent.MessageTemplate.Text);
+        Assert.False(logEvent.Properties.ContainsKey("TotalMs"));
+        Assert.Equal("decoding", ((Serilog.Events.ScalarValue)logEvent.Properties["Status"]).Value);
+        Assert.Equal("false", ((Serilog.Events.ScalarValue)logEvent.Properties["PrefixHit"]).Value);
+    }
+}

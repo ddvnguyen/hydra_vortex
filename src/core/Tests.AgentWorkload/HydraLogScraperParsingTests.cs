@@ -266,4 +266,38 @@ public class HydraLogScraperParsingTests
 
         Assert.Null(sid);
     }
+
+    [Fact]
+    public void ParseRequestTimeline_PartialTimelineFormat_ExtractsFieldsWithoutTotalMs()
+    {
+        const string line = "[2026-08-10T12:00:00.000Z] event=request_timeline timestamp_ms=1754827200000 trace_id=trace_p1 session_id=sess_p1 queue_wait_ms=2 node=rtx route_type=pd prefill_node=\"RTX 5060 Ti\" decode_node=\"Tesla P100\" prefill_model=qwen3.6-35B-mini decode_model=qwen3.6-35B-balanced request_model=moe-35b-pd prefill_ms=120 model_load_ms=0 save_kv_ms=40 save_kv_rpc_ms=15 save_kv_store_ms=25 restore_kv_ms=30 decode_ms=0 tokens_in=512 tokens_out=0 kv_bytes=4096 prefix_hit=false status=decoding";
+
+        var evt = HydraLogScraper.ParseRequestTimeline(line);
+
+        Assert.NotNull(evt);
+        Assert.Equal("rtx", evt.Node);
+        Assert.Equal("pd", evt.RouteType);
+        Assert.Equal(0, evt.TokensOut);
+        Assert.Equal(0f, evt.DecodeMs);
+        Assert.Equal(2f, evt.QueueWaitMs);
+        Assert.Equal(30f, evt.RestoreKvMs);
+        Assert.Equal("decoding", evt.Status);
+    }
+
+    [Fact]
+    public void ParseRequestTimeline_FinalTimelineFormat_ExtractsFieldsWithTotalMs()
+    {
+        const string line = "[2026-08-10T12:00:01.000Z] event=request_timeline timestamp_ms=1754827201000 trace_id=trace_f1 session_id=sess_f1 queue_wait_ms=5 node=rtx route_type=pd prefill_node=\"RTX 5060 Ti\" decode_node=\"Tesla P100\" prefill_model=qwen3.6-35B-mini decode_model=qwen3.6-35B-balanced request_model=moe-35b-pd prefill_ms=120 model_load_ms=10 save_kv_ms=40 save_kv_rpc_ms=15 save_kv_store_ms=25 restore_kv_ms=30 decode_ms=600 total_ms=805 tokens_in=512 tokens_out=128 kv_bytes=4096 prefix_hit=true status=done";
+
+        var evt = HydraLogScraper.ParseRequestTimeline(line);
+
+        Assert.NotNull(evt);
+        Assert.Equal("rtx", evt.Node);
+        Assert.Equal("pd", evt.RouteType);
+        Assert.Equal(128, evt.TokensOut);
+        Assert.Equal(600f, evt.DecodeMs);
+        Assert.Equal(5f, evt.QueueWaitMs);
+        Assert.Equal(30f, evt.RestoreKvMs);
+        Assert.Equal("done", evt.Status);
+    }
 }
