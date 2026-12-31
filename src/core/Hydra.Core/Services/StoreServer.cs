@@ -82,7 +82,7 @@ public sealed class StoreServer : RpcServer
 				await HandlePutMetaAsync(key, payloadLen, reader, writer, ct);
 				break;
 			case OpCode.HeadRegister:
-				await HandleHeadRegisterAsync(key, payloadLen, reader, writer, client, ct);
+				await HandleHeadRegisterAsync(key, traceId, payloadLen, reader, writer, client, ct);
 				break;
 			case OpCode.HeadHeartbeat:
 				await HandleHeadHeartbeatAsync(key, payloadLen, reader, writer, ct);
@@ -640,7 +640,7 @@ public sealed class StoreServer : RpcServer
 	// response frame, so a malformed frame can never desync the connection.
 
 	private async Task HandleHeadRegisterAsync(
-		string key, long payloadLen, PipeReader reader, PipeWriter writer, TcpClient client, CancellationToken ct)
+		string key, string traceId, long payloadLen, PipeReader reader, PipeWriter writer, TcpClient client, CancellationToken ct)
 	{
 		using var _ = StoreMetrics.OpDuration.WithLabels("head_register").NewTimer();
 		try
@@ -705,18 +705,86 @@ public sealed class StoreServer : RpcServer
 					}
 				}
 			}
+			// Optional capability manifest carried in the request trace (JSON) or
+			// trailing metadata. Backward-compatible: older heads send an empty
+			// trace and default to the llama-shim engine.
+			string engine = "llama-shim";
+			string engineVersion = "0.0.0";
+			string? modelAlias = null;
+			string? weightsId = null;
+			string? kvQuant = null;
+			int maxSlots = (int)Math.Min(reg.MaxConcurrent, (ulong)int.MaxValue);
+			uint capabilities = 0;
+			try
+			{
+				var manifestText = traceId;
+				if (string.IsNullOrWhiteSpace(manifestText) && !string.IsNullOrWhiteSpace(endpoint))
+				{
+					var nul = endpoint.IndexOf('\0');
+					if (nul >= 0) manifestText = endpoint.Substring(nul + 1);
+				}
+				if (!string.IsNullOrWhiteSpace(manifestText) && manifestText.TrimStart().StartsWith("{", StringComparison.Ordinal))
+				{
+					using var doc = System.Text.Json.JsonDocument.Parse(manifestText);
+					var root = doc.RootElement;
+					if (root.TryGetProperty("engine", out var e) && e.ValueKind == System.Text.Json.JsonValueKind.String)
+						engine = e.GetString() ?? engine;
+					if (root.TryGetProperty("engine_version", out var ev) && ev.ValueKind == System.Text.Json.JsonValueKind.String)
+						engineVersion = ev.GetString() ?? engineVersion;
+					if (root.TryGetProperty("model_alias", out var ma) && ma.ValueKind == System.Text.Json.JsonValueKind.String)
+						modelAlias = ma.GetString();
+					if (root.TryGetProperty("weights_id", out var wi) && wi.ValueKind == System.Text.Json.JsonValueKind.String)
+						weightsId = wi.GetString();
+					if (root.TryGetProperty("kv_quant", out var kq) && kq.ValueKind == System.Text.Json.JsonValueKind.String)
+						kvQuant = kq.GetString();
+					if (root.TryGetProperty("max_slots", out var ms) && ms.ValueKind == System.Text.Json.JsonValueKind.Number)
+						maxSlots = ms.GetInt32();
+					if (root.TryGetProperty("capabilities", out var caps))
+					{
+						if (caps.ValueKind == System.Text.Json.JsonValueKind.Number)
+							capabilities = (uint)caps.GetInt32();
+						else if (caps.ValueKind == System.Text.Json.JsonValueKind.Array)
+						{
+							foreach (var c in caps.EnumerateArray())
+							{
+								if (c.ValueKind == System.Text.Json.JsonValueKind.String)
+								{
+									var name = c.GetString();
+									capabilities |= name switch
+									{
+										"batch" => 1u,
+										"text_prompt" => 2u,
+										"vision" => 4u,
+										"grammar" => 8u,
+										_ => 0u,
+									};
+								}
+							}
+						}
+					}
+				}
+			}
+			catch { /* ignore malformed manifest; keep defaults */ }
+
+			if (string.IsNullOrWhiteSpace(weightsId) && !string.IsNullOrWhiteSpace(modelAlias))
+				weightsId = modelAlias;
+			if (maxSlots <= 0) maxSlots = (int)Math.Min(reg.MaxConcurrent, (ulong)int.MaxValue);
+
 			var info = new V2HeadInfo(
 				Id: key,
-				// The register payload carries no engine identity; this
-				// Core's only head implementation is the llama.cpp shim head.
-				Engine: "llama-shim",
-				EngineVersion: "0.0.0",
+				Engine: engine,
+				EngineVersion: engineVersion,
 				FreeSlots: (int)Math.Min(reg.MaxConcurrent, (ulong)int.MaxValue),
 				Healthy: true,
 				Host: host,
 				RpcPort: rpcPort,
 				SocketPath: socketPath,
-				Endpoint: endpoint);
+				Endpoint: endpoint,
+				ModelAlias: modelAlias,
+				WeightsId: weightsId,
+				KvQuant: kvQuant,
+				MaxSlots: maxSlots,
+				Capabilities: capabilities);
 
 			_headRegistry.Register(info);
 

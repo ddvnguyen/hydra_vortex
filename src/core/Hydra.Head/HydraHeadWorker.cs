@@ -26,10 +26,15 @@ public class HydraHeadWorker : IAsyncDisposable
     private readonly bool _slotsExplicit;
     private readonly long _totalVramBytes;
     private int _activeSlots;
+    private readonly string _engineKind;
+    private readonly BasaltLaunchOptions? _basaltOptions;
 
     public HydraHeadWorker(string coreHost, int corePort, string engineUdsPath, string headRpcUdsPath,
-        long totalVramBytes = 12L * 1024 * 1024 * 1024, string? headId = null, int? maxConcurrentSlots = null)
+        long totalVramBytes = 12L * 1024 * 1024 * 1024, string? headId = null, int? maxConcurrentSlots = null,
+        string engineKind = "llama-shim", BasaltLaunchOptions? basaltOptions = null)
     {
+        _engineKind = engineKind;
+        _basaltOptions = basaltOptions;
         _slotsExplicit = maxConcurrentSlots.HasValue;
         if (maxConcurrentSlots.HasValue) _maxConcurrentSlots = Math.Max(1, maxConcurrentSlots.Value);
         _headId = string.IsNullOrWhiteSpace(headId) ? Environment.MachineName : headId;
@@ -115,8 +120,18 @@ public class HydraHeadWorker : IAsyncDisposable
         {
             try
             {
-                var response = await _coreClient!.RequestAsync(
-                    OpCode.HeadRegister, _headId, payloadBytes, traceId: "", ct,
+                var manifest = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            engine = _engineKind,
+            engine_version = "0.0.0",
+            model_alias = Environment.GetEnvironmentVariable("HYDRA_V2_MODEL_ALIAS"),
+            weights_id = Environment.GetEnvironmentVariable("HYDRA_V2_WEIGHTS_ID"),
+            kv_quant = Environment.GetEnvironmentVariable("HYDRA_V2_KV_QUANT"),
+            max_slots = _maxConcurrentSlots,
+            capabilities = new[] { "batch", "text_prompt" },
+        });
+        var response = await _coreClient!.RequestAsync(
+                    OpCode.HeadRegister, _headId, payloadBytes, traceId: manifest, ct,
                     requestTimeoutOverride: TimeSpan.FromSeconds(15), payloadIdleBudget: null);
 
                 if ((StatusCode)response.Status == StatusCode.Ok)
@@ -146,8 +161,21 @@ public class HydraHeadWorker : IAsyncDisposable
 
     private async Task InitializeEngineAdapterAsync(CancellationToken ct)
     {
-        Console.WriteLine($"[Head] Initializing engine adapter for {_engineUdsPath}");
-        _engineAdapter = new LlamaShimAdapter(_engineUdsPath);
+        Console.WriteLine($"[Head] Initializing engine adapter ({_engineKind}) for {_engineUdsPath}");
+        if (string.Equals(_engineKind, "basalt", StringComparison.OrdinalIgnoreCase))
+        {
+            var opts = _basaltOptions ?? new BasaltLaunchOptions
+            {
+                BinaryPath = Environment.GetEnvironmentVariable("BASALT_BINARY") ?? "basalt",
+                ModelPath = Environment.GetEnvironmentVariable("BASALT_MODEL"),
+                MaxRunning = _maxConcurrentSlots,
+            };
+            _engineAdapter = new BasaltPipeAdapter(opts);
+        }
+        else
+        {
+            _engineAdapter = new LlamaShimAdapter(_engineUdsPath);
+        }
         await _engineAdapter.StartAsync(ct);
         if (!_slotsExplicit && _engineAdapter is IEngineAdapter adapter)
         {

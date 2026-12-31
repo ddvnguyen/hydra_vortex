@@ -16,9 +16,11 @@ class Program
         string? headId = null;   // --head-id <name>; defaults to the machine name
         long totalVramBytes = 12L * 1024 * 1024 * 1024;
         int? slots = null;
+        string engine = "llama-shim";
         for (int i = 4; i < args.Length; i++)
         {
             if (args[i] == "--head-id" && i + 1 < args.Length) headId = args[++i];
+            else if (args[i] == "--engine" && i + 1 < args.Length) engine = args[++i];
             else if (args[i] == "--vram-gib" && i + 1 < args.Length && double.TryParse(args[i + 1], out var gib))
             {
                 totalVramBytes = (long)(gib * 1024 * 1024 * 1024);
@@ -36,7 +38,7 @@ class Program
         Console.WriteLine($"Head RPC endpoint: {headRpcUdsPath}");
         Console.WriteLine($"Total VRAM advertised: {totalVramBytes / (1024 * 1024 * 1024)} GiB");
 
-        var worker = new HydraHeadWorker(coreHost, corePort, engineUdsPath, headRpcUdsPath, totalVramBytes, headId, slots);
+        var worker = new HydraHeadWorker(coreHost, corePort, engineUdsPath, headRpcUdsPath, totalVramBytes, headId, slots, engine);
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
 
