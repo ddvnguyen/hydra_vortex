@@ -82,7 +82,6 @@ podman run -d \
   -v /:/rootfs:ro \
   -v /run/user/1000/podman:/var/run/socks:rw \
   -v /mnt/containers/:/mnt/containers/:ro \
-  -v hydra-head-promtail-positions:/opt/hydra/promtail-positions:rw \
   -v "$REPO_ROOT/src/llama-cpp/build_sm120/bin/:/llama/bin/:ro" \
   -v "$REPO_ROOT/infra/hydra-head/config:/opt/hydra/config:ro" \
   --health-cmd "curl -f http://localhost:9700/health || exit 1" \
