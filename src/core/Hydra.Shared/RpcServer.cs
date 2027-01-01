@@ -330,7 +330,7 @@ public abstract class RpcServer : IAsyncDisposable
 			using var timeoutCts = new CancellationTokenSource(TimeSpan.FromSeconds(5));
 			try
 			{
-				await Task.WhenAll(_connections).WaitAsync(timeoutCts.Token);
+				await waitTask.WaitAsync(timeoutCts.Token);
 			}
 			catch (TimeoutException)
 			{
