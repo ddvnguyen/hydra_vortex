@@ -60,6 +60,9 @@ scrape_configs:
           - https://komodo.ddvnguyen.com
           - https://vault.ddvnguyen.com
           - https://id.ddvnguyen.com
+          # M-1302: all-mcp-gateway internal gate (ctrl-mcp). Verifies the
+          # service + listener are up independent of CF Access / tunnel.
+          - http://10.10.10.60:8798/healthz
         labels:
           role: probe
     relabel_configs:
@@ -79,6 +82,28 @@ scrape_configs:
           - https://100.108.233.103:8443
         labels:
           role: probe
+    relabel_configs:
+      - source_labels: [__address__]
+        target_label: __param_target
+      - source_labels: [__param_target]
+        target_label: instance
+      - target_label: __address__
+        replacement: blackbox:9115
+
+  # M-1302: all-mcp gateway public edge probe. Unauthenticated POST /mcp must
+  # return 401 + Bearer/OAuth challenge. Catches CF Access misconfig (e.g.
+  # catch-all 302) and origin misrouting that breaks OAuth discovery. Does NOT
+  # detect signed-in wrong-origin (edge returns 401 before origin); see PR/card.
+  - job_name: blackbox-http-oauth
+    metrics_path: /probe
+    params:
+      module: [http_401_oauth]
+    static_configs:
+      - targets:
+          - https://all-mcp.ddvnguyen.com/mcp
+        labels:
+          role: probe
+          service: all-mcp-gateway
     relabel_configs:
       - source_labels: [__address__]
         target_label: __param_target

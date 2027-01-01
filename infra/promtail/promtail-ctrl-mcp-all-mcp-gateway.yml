@@ -1,0 +1,68 @@
+# M-1302: Promtail config for ctrl-mcp (10.10.10.60) to ship
+# all-mcp-gateway.service journald logs to Loki on ctrl-obs (10.10.10.30:3100).
+#
+# Deploy (manual, after M-1287 SSH ACL grant allows access to ctrl-mcp):
+#   1. Copy to ctrl-mcp: /etc/promtail/promtail-all-mcp-gateway.yml
+#   2. Run promtail as a service pointing at this config, e.g.:
+#        promtail -config.file=/etc/promtail/promtail-all-mcp-gateway.yml
+#      or install the distro package / container with this config mounted.
+#   3. Ensure promtail can read the systemd journal (root or systemd-journal group).
+#
+# SECURITY: pipeline_stages redact secrets BEFORE push. Do not remove/relax them.
+# Redacted: Authorization header values, Bearer tokens, Cf-Access-Jwt-Assertion,
+# X-Goog-Api-Key, STITCH_API_KEY. Also redacts common key=value / JSON forms.
+#
+# Access dependency (M-1287): tailnet SSH as ddvnguyen to server-01/ctrl-mcp is
+# currently refused pending Owner ACL grant. This PR lands the config; live
+# promtail install on ctrl-mcp is blocked until that grant is in place.
+
+server:
+  http_listen_port: 9080
+  grpc_listen_port: 0
+
+positions:
+  filename: /var/lib/promtail/positions-all-mcp-gateway.yaml
+
+clients:
+  - url: http://10.10.10.30:3100/loki/api/v1/push
+    timeout: 10s
+    backoff_config:
+      min_period: 500ms
+      max_period: 5m
+      max_retries: 10
+
+scrape_configs:
+  - job_name: ctrl-mcp-all-mcp-gateway
+    journal:
+      max_age: 12h
+      labels:
+        job: all-mcp-gateway
+        host: ctrl-mcp
+        instance: ctrl-mcp
+        service: all-mcp-gateway
+    relabel_configs:
+      # Only ship the all-mcp-gateway unit.
+      - source_labels: ['__journal__systemd_unit']
+        regex: 'all-mcp-gateway\.service'
+        action: keep
+      - source_labels: ['__journal__systemd_unit']
+        target_label: unit
+      - source_labels: ['__journal__hostname']
+        target_label: hostname
+      - source_labels: ['__journal_priority_keyword']
+        target_label: level
+    pipeline_stages:
+      # --- Secret redaction (runs before push) --------------------------------
+      # Promtail `replace` overwrites the CAPTURE GROUPS with a Go template (not
+      # a regex backreference like ${1}). So capture ONLY the secret value.
+      # Any change here must be re-tested with `promtail -stdin -dry-run`.
+
+      # Named header / env / JSON keys, incl. escaped-JSON and "Bearer|Basic x".
+      - replace:
+          expression: '(?i)(?:authorization|cf-access-jwt-assertion|cf-access-client-secret|x-goog-api-key|stitch_api_key)[\\"'']*\s*[:=]\s*[\\"'']*(?:(?:Bearer|Basic|Token)[\s+]+)?([^\s\\"'',;}]+)'
+          replace: '[REDACTED]'
+
+      # Bearer tokens logged without a key.
+      - replace:
+          expression: '(?i)Bearer[\s+]+([A-Za-z0-9._~+/=\-]+)'
+          replace: '[REDACTED]'
