@@ -39,6 +39,7 @@ scrape_configs:
         job: all-mcp-gateway
         host: ctrl-mcp
         instance: ctrl-mcp
+        service: all-mcp-gateway
     relabel_configs:
       # Only ship the all-mcp-gateway unit.
       - source_labels: ['__journal__systemd_unit']
@@ -51,36 +52,17 @@ scrape_configs:
       - source_labels: ['__journal_priority_keyword']
         target_label: level
     pipeline_stages:
-      # --- Secret redaction (MUST run before any output/push) ----------------
-      # Redact Authorization header values (e.g. "Authorization: Bearer xxx",
-      # "authorization":"Bearer xxx", Authorization=Bearer+xxx).
-      - replace:
-          expression: '(?i)(authorization["'']?\s*[:=]\s*["'']?(?:Bearer\s+)?)[^\s"'',;]+'
-          replace: '${1}[REDACTED]'
+      # --- Secret redaction (runs before push) --------------------------------
+      # Promtail `replace` overwrites the CAPTURE GROUPS with a Go template (not
+      # a regex backreference like ${1}). So capture ONLY the secret value.
+      # Any change here must be re-tested with `promtail -stdin -dry-run`.
 
-      # Redact standalone Bearer tokens.
+      # Named header / env / JSON keys, incl. escaped-JSON and "Bearer|Basic x".
       - replace:
-          expression: '(?i)(Bearer\s+)[A-Za-z0-9._\-~=+/]+'
-          replace: '${1}[REDACTED]'
+          expression: '(?i)(?:authorization|cf-access-jwt-assertion|cf-access-client-secret|x-goog-api-key|stitch_api_key)[\\"'']*\s*[:=]\s*[\\"'']*(?:(?:Bearer|Basic|Token)[\s+]+)?([^\s\\"'',;}]+)'
+          replace: '[REDACTED]'
 
-      # Redact Cloudflare Access JWT assertion header/value.
+      # Bearer tokens logged without a key.
       - replace:
-          expression: '(?i)(cf-access-jwt-assertion["'']?\s*[:=]\s*["'']?)[^\s"'',;]+'
-          replace: '${1}[REDACTED]'
-
-      # Redact Google API key header/value.
-      - replace:
-          expression: '(?i)(x-goog-api-key["'']?\s*[:=]\s*["'']?)[^\s"'',;]+'
-          replace: '${1}[REDACTED]'
-
-      # Redact Stitch API key env/header/value.
-      - replace:
-          expression: '(?i)(STITCH_API_KEY["'']?\s*[:=]\s*["'']?)[^\s"'',;]+'
-          replace: '${1}[REDACTED]'
-
-      # Drop empty lines after redaction noise (optional safety).
-      - match:
-          selector: '{job="all-mcp-gateway"}'
-          stages:
-            - static_labels:
-                service: all-mcp-gateway
+          expression: '(?i)Bearer[\s+]+([A-Za-z0-9._~+/=\-]+)'
+          replace: '[REDACTED]'
