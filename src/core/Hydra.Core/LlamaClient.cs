@@ -65,36 +65,6 @@ public sealed class SlotMeta
     public long ElapsedMs { get; init; }
 }
 
-public sealed class RestoreResult
-{
-    [JsonPropertyName("restored")]
-    public bool Restored { get; init; }
-    [JsonPropertyName("n_past")]
-    public int NPast { get; init; }
-    [JsonPropertyName("bytes")]
-    public long Bytes { get; init; }
-}
-
-public sealed class StateStreamResult : IDisposable
-{
-    private readonly HttpResponseMessage _response;
-    public Stream Content { get; }
-    public long ContentLength { get; }
-
-    public StateStreamResult(HttpResponseMessage response, Stream content, long contentLength)
-    {
-        _response = response;
-        Content = content;
-        ContentLength = contentLength;
-    }
-
-    public void Dispose()
-    {
-        _response.Dispose();
-        Content.Dispose();
-    }
-}
-
 public class LlamaClient : IDisposable
 {
     private readonly HttpClient _http;
@@ -115,35 +85,6 @@ public class LlamaClient : IDisposable
     {
         _baseUrl = baseUrl.TrimEnd('/');
         _http = http;
-    }
-
-    public async Task<StateStreamResult> GetStateAsync(int slotId, CancellationToken ct)
-    {
-        var response = await _http.GetAsync(
-            $"{_baseUrl}/slots/{slotId}/state",
-            HttpCompletionOption.ResponseHeadersRead, ct);
-        response.EnsureSuccessStatusCode();
-        var contentLength = response.Content.Headers.ContentLength
-            ?? throw new InvalidOperationException("Missing Content-Length in state response");
-        var stream = await response.Content.ReadAsStreamAsync(ct);
-        return new StateStreamResult(response, stream, contentLength);
-    }
-
-    public async Task<RestoreResult> PutStateAsync(int slotId, Stream data, long contentLength, CancellationToken ct)
-    {
-        var content = new StreamContent(data, 65536);
-        content.Headers.ContentLength = contentLength;
-        content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
-
-        var response = await _http.PutAsync(
-            $"{_baseUrl}/slots/{slotId}/state?erase_existing=true", content, ct);
-        response.EnsureSuccessStatusCode();
-
-        var body = await response.Content.ReadAsStringAsync(ct);
-        if (string.IsNullOrEmpty(body))
-            return new RestoreResult { Restored = false };
-        var result = JsonSerializer.Deserialize<RestoreResult>(body);
-        return result ?? new RestoreResult { Restored = false };
     }
 
     public virtual async Task<SlotMeta> GetStateMetaAsync(int slotId, CancellationToken ct)
@@ -193,29 +134,6 @@ public class LlamaClient : IDisposable
             return;
         }
         response.EnsureSuccessStatusCode();
-    }
-
-    public async Task<int?> FindIdleSlotAsync(CancellationToken ct)
-    {
-        var slots = await GetSlotsAsync(ct);
-        foreach (var s in slots)
-        {
-            if (!s.IsProcessing)
-                return s.Id;
-        }
-        return null;
-    }
-
-    public async Task<int?> WaitForIdleSlotAsync(int timeoutMs, CancellationToken ct)
-    {
-        var sw = System.Diagnostics.Stopwatch.StartNew();
-        while (sw.ElapsedMilliseconds < timeoutMs)
-        {
-            var slot = await FindIdleSlotAsync(ct);
-            if (slot.HasValue) return slot.Value;
-            await Task.Delay(500, ct);
-        }
-        return null;
     }
 
     public void Dispose()
