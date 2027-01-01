@@ -10,7 +10,6 @@ namespace Hydra.Head;
 /// </summary>
 public class BasaltModelFileReader : IDisposable
 {
-    private const ulong Magic = 0x464D5441534142UL; // "BASALTMF" little-endian? We compare bytes instead.
     private static readonly byte[] MagicBytes = System.Text.Encoding.ASCII.GetBytes("BASALTMF");
 
     private readonly string _path;
@@ -25,8 +24,7 @@ public class BasaltModelFileReader : IDisposable
         _header = new byte[64 * 1024];
         using (var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read))
         {
-            if (fs.Read(_header, 0, _header.Length) < _header.Length)
-                throw new InvalidDataException("truncated .basalt header");
+            fs.ReadExactly(_header, 0, _header.Length);
         }
         ParseHeader(path, _header);
     }
@@ -164,6 +162,35 @@ public class BasaltModelFileReader : IDisposable
         return sha.Hash!.SequenceEqual(e.Sha256);
     }
 
+    // GPT-2 byte-level BPE: bytes_to_unicode() maps each byte 0..255 to a
+    // unicode codepoint. vocab.json keys are strings built from those codepoints,
+    // so decoding must invert the map before UTF-8 encoding (otherwise we emit
+    // mojibake like "ĠinputĊ").
+    private static readonly Dictionary<char, byte> UnicodeToByte = BuildUnicodeToByte();
+
+    private static Dictionary<char, byte> BuildUnicodeToByte()
+    {
+        var bs = new List<int>();
+        for (int b = '!'; b <= '~'; b++) bs.Add(b);
+        for (int b = 0xA1; b <= 0xAC; b++) bs.Add(b);
+        for (int b = 0xAE; b <= 0xFF; b++) bs.Add(b);
+        var cs = new List<int>(bs);
+        int n = 0;
+        for (int b = 0; b < 256; b++)
+        {
+            if (!bs.Contains(b))
+            {
+                bs.Add(b);
+                cs.Add(256 + n);
+                n++;
+            }
+        }
+        var map = new Dictionary<char, byte>();
+        for (int i = 0; i < bs.Count; i++)
+            map[(char)cs[i]] = (byte)bs[i];
+        return map;
+    }
+
     // Tokenizer helpers
     private Dictionary<int, string>? _idToToken;
     private Dictionary<int, string> IdToToken
@@ -188,8 +215,18 @@ public class BasaltModelFileReader : IDisposable
 
     public byte[] DecodeTokenBytes(int id)
     {
-        var s = DecodeToken(id);
-        return System.Text.Encoding.UTF8.GetBytes(s);
+        if (!IdToToken.TryGetValue(id, out var s) || string.IsNullOrEmpty(s))
+            return Array.Empty<byte>();
+        var bytes = new List<byte>(s.Length);
+        foreach (var ch in s)
+        {
+            if (UnicodeToByte.TryGetValue(ch, out var b))
+                bytes.Add(b);
+            else
+                // Fall back to UTF-8 for characters not in the byte map (rare).
+                bytes.AddRange(System.Text.Encoding.UTF8.GetBytes(new[] { ch }));
+        }
+        return bytes.ToArray();
     }
 
     public void Dispose() { }

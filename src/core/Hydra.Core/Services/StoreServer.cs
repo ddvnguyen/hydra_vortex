@@ -764,7 +764,7 @@ public sealed class StoreServer : RpcServer
 					}
 				}
 			}
-			catch { /* ignore malformed manifest; keep defaults */ }
+			catch (Exception ex) { _log.Warning("malformed head capability manifest: {Error}", ex.Message); }
 
 			if (string.IsNullOrWhiteSpace(weightsId) && !string.IsNullOrWhiteSpace(modelAlias))
 				weightsId = modelAlias;

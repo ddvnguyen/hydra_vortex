@@ -62,16 +62,36 @@ public sealed class V2SchedulerService : IWorkerScheduler
     {
         var traceId = Guid.NewGuid().ToString("N");
 
-        // Zero-drift tokenization: exact GGUF vocab + GGUF-embedded chat template.
-        var tokens = _tokenizer.TokenizeChat(messages);
-
         // Per-model routing: resolve the requested OpenAI model alias against
         // the registered Heads' advertised model_alias/weights_id and select
-        // the matching engine pool. Falls back to the configured default
-        // template when no model is requested or no Head advertises it.
+        // the matching engine pool.
         var requestedModel = TryReadModel(request);
         var compat = ResolveCompat(requestedModel);
+
+        // Text-prompt strategy for basalt (and other text_prompt engines): render
+        // the chat to UTF-8 prompt text and hash its bytes; GGUF models keep using
+        // VocabLlamaTokenizer token IDs.
+        string? promptText = null;
+        int[] tokens;
+        if (string.Equals(compat.Engine, "basalt", StringComparison.OrdinalIgnoreCase))
+        {
+            var sb = new StringBuilder();
+            foreach (var m in messages)
+            {
+                var role = m.TryGetValue("role", out var r) ? r?.ToString() ?? "user" : "user";
+                var content = m.TryGetValue("content", out var c) ? c?.ToString() ?? string.Empty : string.Empty;
+                sb.Append(role).Append(": ").Append(content).Append('\n');
+            }
+            promptText = sb.ToString();
+            var bytes = Encoding.UTF8.GetBytes(promptText);
+            tokens = bytes.Select(b => (int)b).ToArray();
+        }
+        else
+        {
+            tokens = _tokenizer.TokenizeChat(messages);
+        }
         var hashes = BlockHashChain.Compute(tokens, compat.HashSeed, compat.BlockSize);
+        var promptTokens = string.IsNullOrEmpty(promptText) ? tokens : Array.Empty<int>();
         RoutingDecision decision;
         V2HeadInfo head;
         IDisposable lease;
@@ -82,9 +102,9 @@ public sealed class V2SchedulerService : IWorkerScheduler
             try
             {
                 result = await _control.ExecuteAsync(new V2ExecRequest(
-                    traceId, traceId, head, decision.Compat, tokens, hashes,
+                    traceId, traceId, head, decision.Compat, promptTokens, hashes,
                     decision.RecomputeFromToken, maxTokens,
-                    ReadFloat(request, "temperature", 0.7f), ReadFloat(request, "top_p", 0.9f)), ct);
+                    ReadFloat(request, "temperature", 0.7f), ReadFloat(request, "top_p", 0.9f), promptText), ct);
                 break;
             }
             catch (V2HeadUnavailableException ex)
@@ -255,11 +275,15 @@ public sealed class V2SchedulerService : IWorkerScheduler
             return _defaultTemplate;
 
         // Find a registered Head advertising the requested alias/weights.
-        var match = _heads.Snapshot().FirstOrDefault(h =>
-            string.Equals(h.ModelAlias, requestedModel, StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(h.WeightsId, requestedModel, StringComparison.OrdinalIgnoreCase));
+        // Prefer healthy heads with free slots; never silently fall back to the
+        // default template for an explicitly requested (but unknown) model.
+        var candidates = _heads.Snapshot().Where(h =>
+            (string.Equals(h.ModelAlias, requestedModel, StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(h.WeightsId, requestedModel, StringComparison.OrdinalIgnoreCase))).ToList();
+        var match = candidates.FirstOrDefault(h => h.Healthy && h.FreeSlots > 0)
+            ?? candidates.FirstOrDefault();
         if (match is null)
-            return _defaultTemplate;
+            throw new InvalidOperationException($"no registered head advertises model '{requestedModel}'");
 
         var engine = string.IsNullOrWhiteSpace(match.Engine) ? _defaultTemplate.Engine : match.Engine;
         var version = string.IsNullOrWhiteSpace(match.EngineVersion) ? _defaultTemplate.Version : match.EngineVersion;

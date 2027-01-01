@@ -479,3 +479,4 @@ request. See `specs/rpc-protocol.md` for the v3 `0x43` contract.
 
 - PR: https://github.com/ddvnguyen/hydra_infer/pull/857
 - Added BasaltPipeAdapter + BasaltModelFileReader/BasaltTokenizer and multi-engine/model routing; `dotnet build` 0 errors, Tests.Shared (79) + Tests.Core (637) pass; no GPU touched.
+- Basalt `--grammar` (`grammar=`/`gprompt=`) and `--vision` (`ENC`/`GENI`) are pass-through launch flags + capability bits; live exercise deferred to RTX 5060 Ti cutover follow-up.

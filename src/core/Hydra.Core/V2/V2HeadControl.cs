@@ -21,7 +21,8 @@ public sealed record V2ExecRequest(
     int RecomputeFromToken,
     int MaxTokens,
     float Temperature,
-    float TopP);
+    float TopP,
+    string? Prompt = null);
 
 public sealed record V2ExecResult(
     int SlotId,
@@ -86,17 +87,36 @@ public sealed class RpcV2HeadControl : IV2HeadControl
     /// </summary>
     public async Task<V2ExecResult> ExecuteAsync(V2ExecRequest request, CancellationToken ct)
     {
-        var payload = JsonSerializer.SerializeToUtf8Bytes(new
+        object payloadObj;
+        if (!string.IsNullOrEmpty(request.Prompt))
         {
-            compat = request.Compat.Key,
-            tokens = request.PromptTokens,
-            block_hashes = request.BlockHashes,
-            recompute_from_token = request.RecomputeFromToken,
-            max_tokens = request.MaxTokens,
-            temperature = request.Temperature,
-            top_p = request.TopP,
-            kv_bytes_through_main = 0,
-        });
+            payloadObj = new
+            {
+                compat = request.Compat.Key,
+                prompt = request.Prompt,
+                block_hashes = request.BlockHashes,
+                recompute_from_token = request.RecomputeFromToken,
+                max_tokens = request.MaxTokens,
+                temperature = request.Temperature,
+                top_p = request.TopP,
+                kv_bytes_through_main = 0,
+            };
+        }
+        else
+        {
+            payloadObj = new
+            {
+                compat = request.Compat.Key,
+                tokens = request.PromptTokens,
+                block_hashes = request.BlockHashes,
+                recompute_from_token = request.RecomputeFromToken,
+                max_tokens = request.MaxTokens,
+                temperature = request.Temperature,
+                top_p = request.TopP,
+                kv_bytes_through_main = 0,
+            };
+        }
+        var payload = JsonSerializer.SerializeToUtf8Bytes(payloadObj);
 
         Socket socket;
         try { socket = await ConnectAsync(request.Head, ct); }
