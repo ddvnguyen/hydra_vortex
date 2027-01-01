@@ -17,9 +17,9 @@ namespace Hydra.Head;
 ///
 /// Concurrency model: each ExecuteWithTraceAsync call opens its OWN short-lived UDS
 /// connection (the shim spawns one handle_client thread per accepted connection and
-/// serializes decode work through an engine mutex). AbortAsync likewise opens a
-/// separate connection so the 0x55 ABORT reaches an independent handle_client thread
-/// while run_request is active, instead of racing on a shared socket.
+/// multiplexes active slots through a continuous-batching scheduler loop). AbortAsync
+/// likewise opens a separate connection so the 0x55 ABORT reaches an independent
+/// handle_client thread while decode is active, instead of racing on a shared socket.
 ///
 /// All socket I/O is ASYNCHRONOUS (ReceiveAsync/SendAsync/ConnectAsync). This is
 /// load-bearing: a long decode must NOT hold a thread-pool thread while waiting on
