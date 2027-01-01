@@ -30,13 +30,12 @@ import argparse
 import asyncio
 import json
 import os
-import sys
 import time
 from uuid import uuid4
 
 import httpx
 
-from tests.bench.harness import BenchmarkHarness, Report, percentile
+from tests.bench.harness import BenchmarkHarness
 
 # 4K context, 200 tokens — long-running, gives the kill time to land mid-decode.
 SYSTEM_PROMPT = (
@@ -117,7 +116,7 @@ async def _try_ssh_kill(p100_host: str, timeout_s: float = 15.0) -> tuple[bool, 
             stderr=asyncio.subprocess.PIPE,
         )
         try:
-            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
         except asyncio.TimeoutError:
             proc.kill()
             await proc.wait()

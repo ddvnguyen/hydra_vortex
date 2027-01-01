@@ -36,7 +36,7 @@ from uuid import uuid4
 
 import httpx
 
-from tests.bench.harness import BenchmarkHarness, Report, percentile
+from tests.bench.harness import BenchmarkHarness, percentile
 
 # 2K context, 200 tokens — enough to keep the KV state non-trivial
 # for the post-swap verification.
