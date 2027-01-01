@@ -158,6 +158,44 @@ services:
       component: observability
     restart: unless-stopped
 
+  # ── Arize Phoenix OSS — agent observability plane (M-1257, ADR M-1275 DQ2) ──
+  # ctrl-obs has no Postgres 16 or otel-collector baseline; per ADR M-1275 DQ2
+  # Phoenix is SQLite-backed in ctrl-obs with 14-day retention (set before first
+  # DB init) and mem_limit 768m. Keep gRPC on loopback 14317 in the host-network
+  # infra stack so the OTel Collector owns :4317 on the tailnet/LAN. Secrets
+  # (PHOENIX_SECRET, PHOENIX_ADMIN_SECRET, PHOENIX_API_KEY) live in
+  # /opt/obs-stack/.env on server-01, never in git.
+  phoenix:
+    image: arizephoenix/phoenix:version-23.5.0
+    network_mode: host
+    mem_limit: 768m
+    volumes:
+      - phoenix-data:/data
+    environment:
+      - PHOENIX_PORT=6006
+      - PHOENIX_GRPC_PORT=14317
+      - PHOENIX_HOST=0.0.0.0
+      - PHOENIX_WORKING_DIR=/data
+      - PHOENIX_DEFAULT_RETENTION_POLICY_DAYS=14
+      - PHOENIX_ALLOW_EXTERNAL_RESOURCES=false
+      - PHOENIX_DISABLE_MODEL_COST_AUTO_UPDATE=true
+      - PHOENIX_TELEMETRY_ENABLED=false
+      - PHOENIX_ENABLE_AUTH=true
+      - PHOENIX_USE_SECURE_COOKIES=true
+      - PHOENIX_CSRF_TRUSTED_ORIGINS=https://phoenix.ddvnguyen.com
+      - PHOENIX_SECRET=${PHOENIX_SECRET}
+      - PHOENIX_ADMIN_SECRET=${PHOENIX_ADMIN_SECRET}
+      - PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD=${PHOENIX_DEFAULT_ADMIN_INITIAL_PASSWORD}
+    labels:
+      component: observability
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:6006/healthz', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+    restart: unless-stopped
+
   # ── OTel Collector gateway (PR #369) ────────────────────────────────────
   # Receives OTLP/HTTP on :4318 from all Hydra services (C# Hydra.Core,
   # Go hydra-head + child llama-engine / node_exporter / nvidia_exporter).
@@ -179,9 +217,13 @@ services:
   otel-collector:
     image: otel/opentelemetry-collector-contrib:0.110.0
     network_mode: host
+    mem_limit: 192m
     volumes:
       - ./otel-collector/config.yaml:/etc/otelcol/config.yaml:ro
     command: --config=/etc/otelcol/config.yaml
+    environment:
+      # M-1257: Phoenix system API key used by the otlp/phoenix traces exporter.
+      - PHOENIX_API_KEY=${PHOENIX_API_KEY}
     labels:
       component: observability
     restart: unless-stopped
@@ -193,3 +235,4 @@ volumes:
   pgadmin-data:
   pg-data:
   openwebui-data:
+  phoenix-data:

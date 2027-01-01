@@ -74,6 +74,33 @@ which relays summaries into the Infrastructure Thread (`M-1237`).
 promtail configs still push over the tailnet until the server-01 inbound LAN TCP
 drop is cleared; tailnet push remains working. Track the blocker on M-1267 §7.
 
+## Agent observability — Arize Phoenix (M-1257)
+Arize Phoenix OSS (`arizephoenix/phoenix:version-23.5.0`) runs inside `ctrl-obs`
+on server-01 (`10.10.10.30`), SQLite-backed (`phoenix-data` volume, 14-day
+retention via `PHOENIX_DEFAULT_RETENTION_POLICY_DAYS=14` set before first DB
+init, `mem_limit: 768m` per ADR M-1275 DQ2). Authentication is on
+(`PHOENIX_ENABLE_AUTH=true`); secrets live only in `/opt/obs-stack/.env` (mode
+`600`).
+
+- **OTLP ingest (tailnet/LAN only):** `100.108.233.103:4317` (gRPC) and
+  `:4318` (HTTP) terminate on `obs-otel-collector` (inside `ctrl-obs`), which
+  applies `memory_limiter`, `transform/redact_secrets` (strips Bearer / `ghp_` /
+  `gho_` / `mat_` / `sk-`, truncates attributes to 4096 chars) and `batch`
+  before forwarding to Phoenix over the internal `obs-network`. Phoenix HTTP
+  (`:6006`) is also reachable on the tailnet via Incus proxy. None of these
+  ports are exposed through Cloudflare Tunnel.
+- **UI:** `https://phoenix.ddvnguyen.com` is registered as a portal service
+  (`10.10.10.30:6006`) and gated by Cloudflare Access (wildcard
+  `*.ddvnguyen.com` app, Pocket ID IdP). Phoenix project for all agent spans:
+  `mmx` (`openinference.project.name=mmx`). Trace deep-link:
+  `https://phoenix.ddvnguyen.com/redirects/traces/<32-hex-trace-id>`.
+- **Grafana/Loki deep-links:** the Loki datasource carries derived fields
+  `mmx_trace` (32-hex trace id in log lines) and `trace_id` (structured
+  metadata label) linking to the Phoenix redirect route.
+- **Eval sync:** `mmx_run_score` rows are pushed as Phoenix `CODE` annotations
+  (`mmx.raw_score`, `mmx.harness_lift`, `mmx.identity_score`,
+  `mmx.digest_bypass_ok`) keyed by the deterministic root span id. See M-1257.
+
 ## Dashboard panels
 1. Service Metrics: request rate, sessions, store ops, bytes, cache hit rate, migrations
 2. KV Save/Restore Performance: save/restore p50/p95 duration

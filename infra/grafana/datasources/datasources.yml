@@ -16,3 +16,15 @@ datasources:
     jsonData:
       timeout: 60
       maxLines: 1000
+      derivedFields:
+        # Clickable trace deep-links from agent logs to Arize Phoenix (M-1257).
+        - name: mmx_trace
+          matcherType: regex
+          matcherRegex: '([0-9a-f]{32})'
+          url: 'https://phoenix.ddvnguyen.com/redirects/traces/$${__value.raw}'
+          urlDisplayLabel: 'View trace in Phoenix'
+        - name: trace_id
+          matcherType: label
+          matcherRegex: '(.+)'
+          url: 'https://phoenix.ddvnguyen.com/redirects/traces/$${__value.raw}'
+          urlDisplayLabel: 'View trace in Phoenix'
