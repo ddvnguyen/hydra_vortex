@@ -2,7 +2,7 @@ namespace Hydra.Core;
 
 /// <summary>
 /// Per-session chunk cache facade. Preserves the legacy LocalChunkCache API
-/// (used by WorkerSchedulerService.cs and StateHandler.cs) on top of the new
+/// (used by WorkerSchedulerService.cs) on top of the new
 /// two-tier L1 (tmpfs, byte-LRU) + L2 (PG, age-LRU) implementation.
 ///
 /// All session-scoped methods key on (sessionId, hash). The L2 is consulted

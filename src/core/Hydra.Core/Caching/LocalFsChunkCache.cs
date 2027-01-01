@@ -15,7 +15,7 @@ namespace Hydra.Core.Caching;
 /// to the L2 (via IContentChunkStore) on every SaveChunkDataAsync.
 ///
 /// Implements <see cref="IChunkCache"/> (the session+hash API used by
-/// WorkerSchedulerService and StateHandler).
+/// WorkerSchedulerService).
 /// </summary>
 public sealed class LocalFsChunkCache : IChunkCache
 {

@@ -4,7 +4,7 @@ namespace Hydra.Core;
 
 /// <summary>
 /// Two-tier chunk cache facade. Preserves the legacy LocalChunkCache API
-/// (used by WorkerSchedulerService and StateHandler) on top of:
+/// (used by WorkerSchedulerService) on top of:
 ///   * L1 = <see cref="LocalFsChunkCache"/>: per-session, tmpfs, byte-LRU
 ///     (default 20 GB), with at-write eviction and a periodic sweep owned
 ///     by <see cref="Services.ChunkCacheSweepService"/> (#615).
