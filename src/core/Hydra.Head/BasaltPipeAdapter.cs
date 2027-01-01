@@ -2,7 +2,6 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using System.Text;
-using System.Threading.Channels;
 using Hydra.Shared.V2;
 
 namespace Hydra.Head;
@@ -14,17 +13,12 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
     private StreamWriter? _stdin;
     private StreamReader? _stdout;
     private Task? _stderrDrain;
-    private Task? _readerTask;
-    private readonly CancellationTokenSource _readerCts = new();
+    private readonly SemaphoreSlim _execLock = new(1, 1);
     private readonly SemaphoreSlim _stdinLock = new(1, 1);
-    private readonly SemaphoreSlim _admissionLock = new(1, 1);
     private readonly ConcurrentQueue<string> _stderrTail = new();
     private Func<string, IReadOnlyList<uint>>? _tokenize;
     private Func<IReadOnlyList<uint>, byte[]>? _decode;
     private readonly ConcurrentDictionary<ulong, int> _requestSlots = new();
-    private readonly ConcurrentDictionary<int, Channel<string>> _slotChannels = new();
-    private readonly Channel<string> _admissionChannel = Channel.CreateUnbounded<string>();
-    private readonly ConcurrentDictionary<int, byte> _activeSlots = new();
     private bool _healthy;
     private int _batchSlots = 4;
     private int _nextSlot;
@@ -82,13 +76,13 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
         _stdout = _process.StandardOutput;
         _stdin.AutoFlush = true;
 
-        _stderrDrain = DrainStderrAsync(_process.StandardError);
+        var stderrDrain = DrainStderrAsync(_process.StandardError);
+        _ = stderrDrain;
         await WaitForReadyAsync(ct);
         if (_launch.MaxRunning > 0) _batchSlots = _launch.MaxRunning;
         if (Info.TryGetValue("batch_slots", out var bs) && int.TryParse(bs, out var parsed) && parsed > 0)
             _batchSlots = parsed;
         _healthy = true;
-        _readerTask = Task.Run(() => ReaderLoopAsync(_readerCts.Token));
     }
 
     public IReadOnlyList<string> BuildArguments()
@@ -166,48 +160,6 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
         catch (ObjectDisposedException) { }
     }
 
-    private async Task ReaderLoopAsync(CancellationToken ct)
-    {
-        try
-        {
-            var stdout = _stdout;
-            if (stdout is null) return;
-            string? line;
-            while (!ct.IsCancellationRequested && (line = await stdout.ReadLineAsync(ct)) != null)
-            {
-                if (line.StartsWith("PROMPT ", StringComparison.Ordinal) ||
-                    line.StartsWith("PMATCH ", StringComparison.Ordinal) ||
-                    line.StartsWith("BWAIT", StringComparison.Ordinal) ||
-                    line.StartsWith("CONV", StringComparison.Ordinal) ||
-                    line.StartsWith("INFO", StringComparison.Ordinal) ||
-                    line.StartsWith("ERR", StringComparison.Ordinal))
-                {
-                    await _admissionChannel.Writer.WriteAsync(line, ct);
-                    continue;
-                }
-
-                // Slot-routed lines: BADM/BT/BDONE/T <slot> ...
-                var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                if (parts.Length >= 2 && int.TryParse(parts[1], out var slot) &&
-                    (parts[0] == "BADM" || parts[0] == "BT" || parts[0] == "BDONE" || parts[0] == "T"))
-                {
-                    if (_slotChannels.TryGetValue(slot, out var ch))
-                    {
-                        await ch.Writer.WriteAsync(line, ct);
-                        continue;
-                    }
-                }
-                // Fallback: admission channel.
-                await _admissionChannel.Writer.WriteAsync(line, ct);
-            }
-            // EOF: signal channels closed.
-            _admissionChannel.Writer.TryComplete();
-            foreach (var ch in _slotChannels.Values) ch.Writer.TryComplete();
-        }
-        catch (OperationCanceledException) { }
-        catch (Exception) { }
-    }
-
     public Task<bool> ProbeAsync(CancellationToken ct) => Task.FromResult(IsHealthy);
 
     public async Task<int> GetSlotsAsync(CancellationToken ct) => _batchSlots;
@@ -227,43 +179,43 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
         ExecRequestPayload request, ReadOnlyMemory<byte> trace, [EnumeratorCancellation] CancellationToken ct,
         Func<EngineExecInfo, Task>? onAccepted = null)
     {
-        bool textPrompt = request.DecodeMode == 0;
-        string promptText = string.Empty;
-        IReadOnlyList<uint> tokenIds = Array.Empty<uint>();
-        if (textPrompt)
+        await _execLock.WaitAsync(ct);
+        try
         {
-            promptText = System.Text.Encoding.UTF8.GetString(trace.Span);
-        }
-        else
-        {
-            var ids = new List<uint>();
-            var span = trace.Span;
-            for (int i = 0; i + 4 <= span.Length; i += 4)
-                ids.Add(BitConverter.ToUInt32(span.Slice(i, 4)));
-            tokenIds = ids;
-        }
-
-        string handle = "0";
-        int cachedTokens = 0;
-        int slotId = _nextSlot++ % Math.Max(1, _batchSlots);
-        bool solo = _batchSlots <= 1;
-
-        var stdin = _stdin ?? throw new InvalidOperationException("not started");
-        var stdout = _stdout ?? throw new InvalidOperationException("not started");
-
-        // Admission (serialized): PROMPT/PROMPTI + PMATCH.
-        if (!solo)
-        {
-            await _admissionLock.WaitAsync(ct);
-            try
+            bool textPrompt = request.DecodeMode == 0;
+            string promptText = string.Empty;
+            IReadOnlyList<uint> tokenIds = Array.Empty<uint>();
+            if (textPrompt)
             {
-                await WriteStdinAsync(ct, textPrompt
-                    ? $"PROMPT {System.Text.Encoding.UTF8.GetByteCount(promptText)}\n{promptText}"
-                    : $"PROMPTI {string.Join(',', tokenIds)}");
+                promptText = System.Text.Encoding.UTF8.GetString(trace.Span);
+            }
+            else
+            {
+                var ids = new List<uint>();
+                var span = trace.Span;
+                for (int i = 0; i + 4 <= span.Length; i += 4)
+                    ids.Add(BitConverter.ToUInt32(span.Slice(i, 4)));
+                tokenIds = ids;
+            }
 
-                // Read PROMPT reply.
+            string handle = "0";
+            int cachedTokens = 0;
+            int slotId = _nextSlot++ % Math.Max(1, _batchSlots);
+            bool solo = _batchSlots <= 1;
+
+            var stdin = _stdin ?? throw new InvalidOperationException("not started");
+            var stdout = _stdout ?? throw new InvalidOperationException("not started");
+
+            // Admission (batch only).
+            if (!solo)
+            {
+                // PROMPT (raw framing, no trailing newline after body).
+                await WriteRawAsync(ct, textPrompt
+                    ? $"PROMPT {System.Text.Encoding.UTF8.GetByteCount(promptText)}\n{promptText}"
+                    : $"PROMPTI {string.Join(',', tokenIds)}\n");
+
                 string? line = null;
-                while ((line = await ReadAdmissionAsync(ct)) != null)
+                while ((line = await stdout.ReadLineAsync(ct)) != null)
                 {
                     if (line.StartsWith("PROMPT ", StringComparison.Ordinal))
                     {
@@ -271,16 +223,17 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
                         if (parts.Length >= 2 && parts[1] == "ERR")
                             throw new EngineUnavailableException($"basalt PROMPT ERR: {line}");
                         if (parts.Length >= 2) handle = parts[1];
-                        if (parts.Length >= 3) int.TryParse(parts[2], out _);
                         break;
                     }
+                    if (line.StartsWith("CONV", StringComparison.Ordinal)) continue;
+                    if (line.StartsWith("INFO", StringComparison.Ordinal)) continue;
                     if (line is null) throw new EngineUnavailableException("basalt exited during PROMPT");
                 }
                 if (line is null) throw new EngineUnavailableException("basalt exited during PROMPT");
 
-                await WriteStdinAsync(ct, $"PMATCH {handle}");
+                await WriteLineAsync(ct, $"PMATCH {handle}");
 
-                while ((line = await ReadAdmissionAsync(ct)) != null)
+                while ((line = await stdout.ReadLineAsync(ct)) != null)
                 {
                     if (line.StartsWith("PMATCH ", StringComparison.Ordinal))
                     {
@@ -295,7 +248,7 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
                                 var entry = parts[i];
                                 var colon = entry.IndexOf(':');
                                 var matchStr = colon >= 0 ? entry.Substring(0, colon) : entry;
-                                if (int.TryParse(matchStr, out var m) && m > bestMatch && !_activeSlots.ContainsKey(i - 2))
+                                if (int.TryParse(matchStr, out var m) && m > bestMatch)
                                 {
                                     bestMatch = m;
                                     bestSlot = i - 2;
@@ -307,45 +260,34 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
                         }
                         break;
                     }
+                    if (line.StartsWith("CONV", StringComparison.Ordinal)) continue;
                     if (line is null) throw new EngineUnavailableException("basalt exited during PMATCH");
                 }
                 if (line is null) throw new EngineUnavailableException("basalt exited during PMATCH");
             }
-            finally
-            {
-                _admissionLock.Release();
-            }
-        }
 
-        if (onAccepted is not null)
-            await onAccepted(new EngineExecInfo(slotId, cachedTokens));
+            if (onAccepted is not null)
+                await onAccepted(new EngineExecInfo(slotId, cachedTokens));
 
-        _requestSlots[request.PromptHash] = slotId;
-        _activeSlots.TryAdd(slotId, 0);
+            _requestSlots[request.PromptHash] = slotId;
 
-        // Create slot channel for reader dispatch.
-        var slotChannel = Channel.CreateUnbounded<string>();
-        _slotChannels[slotId] = slotChannel;
-
-        int maxNew = (int)request.MaxTokens;
-        try
-        {
+            int maxNew = (int)request.MaxTokens;
             if (solo)
             {
                 if (textPrompt)
                 {
                     var bytes = System.Text.Encoding.UTF8.GetBytes(promptText);
-                    await WriteStdinAsync(ct, $"GENT {maxNew} {bytes.Length}\n{promptText}");
+                    await WriteRawAsync(ct, $"GENT {maxNew} {bytes.Length}\n{promptText}");
                 }
                 else
                 {
-                    await WriteStdinAsync(ct, $"GEN {maxNew} {string.Join(',', tokenIds)}");
+                    await WriteLineAsync(ct, $"GEN {maxNew} {string.Join(',', tokenIds)}");
                 }
 
                 int produced = 0;
                 while (true)
                 {
-                    var line = await ReadSlotAsync(slotId, slotChannel, ct);
+                    var line = await stdout.ReadLineAsync(ct);
                     if (line is null) throw new EngineUnavailableException("basalt exited during solo generation");
                     if (line.StartsWith("T ", StringComparison.Ordinal))
                     {
@@ -381,25 +323,19 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
                 if (request.Temperature > 0) sb.Append($" temperature={request.Temperature.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}");
                 if (request.TopP < 1f) sb.Append($" top_p={request.TopP.ToString("R", System.Globalization.CultureInfo.InvariantCulture)}");
                 sb.Append($" #{handle}");
-                await WriteStdinAsync(ct, sb.ToString());
+                await WriteLineAsync(ct, sb.ToString());
 
                 int produced = 0;
                 bool done = false;
                 while (!done)
                 {
-                    var line = await ReadSlotAsync(slotId, slotChannel, ct);
+                    var line = await stdout.ReadLineAsync(ct);
                     if (line is null) throw new EngineUnavailableException("basalt exited during batch generation");
                     if (line.StartsWith($"BADM {slotId} ", StringComparison.Ordinal))
                     {
                         var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-                        if (parts.Length >= 3 && parts[2] == "0")
-                        {
-                            done = true;
-                        }
-                        if (parts.Length >= 3 && parts[2] == "1")
-                        {
-                            // admission token follows as T <id>
-                        }
+                        if (parts.Length >= 3 && parts[2] == "0") done = true;
+                        if (line.Contains("BWAIT")) { }
                         continue;
                     }
                     else if (line.StartsWith("BWAIT", StringComparison.Ordinal))
@@ -449,25 +385,36 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
                         throw new InvalidOperationException($"basalt error: {line}");
                 }
             }
+
+            // PFREE cleanup.
+            if (!solo && handle != "0")
+            {
+                try { await WriteLineAsync(CancellationToken.None, $"PFREE {handle}"); } catch { }
+            }
         }
         finally
         {
-            _slotChannels.TryRemove(slotId, out _);
-            _activeSlots.TryRemove(slotId, out _);
             _requestSlots.TryRemove(request.PromptHash, out _);
-            try
-            {
-                if (!solo && handle != "0")
-                {
-                    await WriteStdinAsync(CancellationToken.None, $"PFREE {handle}");
-                }
-            }
-            catch { }
-            _currentHandle = "0";
+            _execLock.Release();
         }
     }
 
-    private async Task WriteStdinAsync(CancellationToken ct, string text)
+    private async Task WriteRawAsync(CancellationToken ct, string text)
+    {
+        await _stdinLock.WaitAsync(ct);
+        try
+        {
+            var stdin = _stdin ?? throw new InvalidOperationException("not started");
+            await stdin.WriteAsync(text.AsMemory(), ct);
+            await stdin.FlushAsync(ct);
+        }
+        finally
+        {
+            _stdinLock.Release();
+        }
+    }
+
+    private async Task WriteLineAsync(CancellationToken ct, string text)
     {
         await _stdinLock.WaitAsync(ct);
         try
@@ -482,82 +429,27 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
         }
     }
 
-    private async Task<string?> ReadAdmissionAsync(CancellationToken ct)
-    {
-        try
-        {
-            return await _admissionChannel.Reader.ReadAsync(ct);
-        }
-        catch (ChannelClosedException) { return null; }
-        catch (OperationCanceledException) { throw; }
-    }
-
-    private async Task<string?> ReadSlotAsync(int slotId, Channel<string> ch, CancellationToken ct)
-    {
-        try
-        {
-            return await ch.Reader.ReadAsync(ct);
-        }
-        catch (ChannelClosedException) { return null; }
-        catch (OperationCanceledException) { throw; }
-    }
-
     public Task AbortAsync(ulong requestId, byte reason, CancellationToken ct)
     {
-        // Non-blocking: write BSTOP under the stdin lock (never waits on a stream).
         _ = Task.Run(async () =>
         {
             try
             {
-                bool solo = _batchSlots <= 1;
                 int slot = _requestSlots.TryGetValue(requestId, out var s) ? s : 0;
-                if (solo)
+                bool solo = _batchSlots <= 1;
+                await _stdinLock.WaitAsync(ct);
+                try
                 {
-                    await _stdinLock.WaitAsync(ct);
-                    try
-                    {
-                        if (_stdin is not null)
-                        {
-                            await _stdin.WriteLineAsync("STOP".AsMemory(), ct);
-                            await _stdin.FlushAsync(ct);
-                        }
-                    }
-                    finally { _stdinLock.Release(); }
+                    if (_stdin is null) return;
+                    if (solo)
+                        await _stdin.WriteLineAsync("STOP".AsMemory(), ct);
+                    else
+                        await _stdin.WriteLineAsync($"BSTOP {slot}".AsMemory(), ct);
+                    await _stdin.FlushAsync(ct);
                 }
-                else if (_slotChannels.TryGetValue(slot, out var ch))
+                finally
                 {
-                    await _stdinLock.WaitAsync(ct);
-                    try
-                    {
-                        if (_stdin is not null)
-                        {
-                            await _stdin.WriteLineAsync($"BSTOP {slot}".AsMemory(), ct);
-                            await _stdin.FlushAsync(ct);
-                        }
-                    }
-                    finally { _stdinLock.Release(); }
-
-                    using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-                    using var linked = CancellationTokenSource.CreateLinkedTokenSource(ct, timeout.Token);
-                    string? line;
-                    while ((line = await ReadSlotAsync(slot, ch, linked.Token)) != null)
-                    {
-                        if (line.StartsWith($"BDONE {slot} ", StringComparison.Ordinal)) break;
-                        if (line.StartsWith("DONE", StringComparison.Ordinal)) break;
-                    }
-                }
-                else
-                {
-                    await _stdinLock.WaitAsync(ct);
-                    try
-                    {
-                        if (_stdin is not null)
-                        {
-                            await _stdin.WriteLineAsync($"BSTOP {slot}".AsMemory(), ct);
-                            await _stdin.FlushAsync(ct);
-                        }
-                    }
-                    finally { _stdinLock.Release(); }
+                    _stdinLock.Release();
                 }
             }
             catch { }
@@ -569,11 +461,14 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
     {
         try
         {
-            _readerCts.Cancel();
-            if (_readerTask is not null) { try { await _readerTask; } catch { } }
-            if (_stdin is not null) await _stdin.WriteLineAsync("QUIT".AsMemory(), ct);
+            // Write QUIT first.
+            if (_stdin is not null)
+            {
+                await _stdinLock.WaitAsync(ct);
+                try { await _stdin.WriteLineAsync("QUIT".AsMemory(), ct); await _stdin.FlushAsync(ct); }
+                finally { _stdinLock.Release(); }
+            }
             _process?.WaitForExit(5000);
-            if (_stderrDrain is not null) _stderrDrain.Wait(TimeSpan.FromSeconds(2));
         }
         catch { }
         finally
@@ -582,16 +477,15 @@ public sealed class BasaltPipeAdapter : ITokenTraceAdapter
             _stdin?.Dispose();
             _stdout?.Dispose();
             _process?.Dispose();
-            _stdin = null; _stdout = null; _process = null; _stderrDrain = null; _readerTask = null;
+            _stdin = null; _stdout = null; _process = null;
         }
     }
 
     public async ValueTask DisposeAsync()
     {
         await StopAsync();
+        _execLock.Dispose();
         _stdinLock.Dispose();
-        _admissionLock.Dispose();
-        _readerCts.Dispose();
     }
 }
 
