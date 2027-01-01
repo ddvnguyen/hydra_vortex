@@ -85,7 +85,8 @@ init, `mem_limit: 768m` per ADR M-1275 DQ2). Authentication is on
 - **OTLP ingest (tailnet/LAN only):** `100.108.233.103:4317` (gRPC) and
   `:4318` (HTTP) terminate on `obs-otel-collector` (inside `ctrl-obs`), which
   applies `memory_limiter`, `transform/redact_secrets` (strips Bearer / `ghp_` /
-  `gho_` / `mat_` / `sk-`, truncates attributes to 4096 chars) and `batch`
+  `gho_` / `ghs_` / `github_pat_` / `mat_` / `mul_` / `sk-` tokens of 16+
+  characters, truncates attributes to 4096 chars) and `batch`
   before forwarding to Phoenix over the internal `obs-network`. Phoenix HTTP
   (`:6006`) is also reachable on the tailnet via Incus proxy. None of these
   ports are exposed through Cloudflare Tunnel.
@@ -97,9 +98,10 @@ init, `mem_limit: 768m` per ADR M-1275 DQ2). Authentication is on
 - **Grafana/Loki deep-links:** the Loki datasource carries derived fields
   `mmx_trace` (32-hex trace id in log lines) and `trace_id` (structured
   metadata label) linking to the Phoenix redirect route.
-- **Eval sync:** `mmx_run_score` rows are pushed as Phoenix `CODE` annotations
-  (`mmx.raw_score`, `mmx.harness_lift`, `mmx.identity_score`,
-  `mmx.digest_bypass_ok`) keyed by the deterministic root span id. See M-1257.
+- **Eval sync (planned, not yet implemented):** `mmx_run_score` rows are to be
+  pushed as Phoenix `CODE` annotations (`mmx.raw_score`, `mmx.harness_lift`,
+  `mmx.identity_score`, `mmx.digest_bypass_ok`) keyed by the root span id
+  (M-1257 Phase 2).
 
 ## Dashboard panels
 1. Service Metrics: request rate, sessions, store ops, bytes, cache hit rate, migrations

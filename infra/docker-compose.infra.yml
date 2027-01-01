@@ -161,8 +161,9 @@ services:
   # ── Arize Phoenix OSS — agent observability plane (M-1257, ADR M-1275 DQ2) ──
   # ctrl-obs has no Postgres 16 or otel-collector baseline; per ADR M-1275 DQ2
   # Phoenix is SQLite-backed in ctrl-obs with 14-day retention (set before first
-  # DB init) and mem_limit 768m. Keep gRPC on loopback 14317 in the host-network
-  # infra stack so the OTel Collector owns :4317 on the tailnet/LAN. Secrets
+  # DB init) and mem_limit 768m. gRPC moves to 14317 in the host-network
+  # infra stack so the OTel Collector owns :4317 (14317 is not loopback-bound;
+  # Phoenix auth protects it). Secrets
   # (PHOENIX_SECRET, PHOENIX_ADMIN_SECRET, PHOENIX_API_KEY) live in
   # /opt/obs-stack/.env on server-01, never in git.
   phoenix:

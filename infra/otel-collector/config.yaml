@@ -74,17 +74,17 @@ processors:
       - context: resource
         statements:
           - replace_all_patterns(attributes, "value", "(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]")
-          - replace_all_patterns(attributes, "value", "(ghp_|gho_|mat_|sk-)[A-Za-z0-9_-]+", "[REDACTED]")
+          - replace_all_patterns(attributes, "value", "\\b(ghp_|gho_|ghs_|github_pat_|mat_|mul_|sk-)[A-Za-z0-9_-]{16,}", "[REDACTED]")
           - truncate_all(attributes, 4096)
       - context: span
         statements:
           - replace_all_patterns(attributes, "value", "(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]")
-          - replace_all_patterns(attributes, "value", "(ghp_|gho_|mat_|sk-)[A-Za-z0-9_-]+", "[REDACTED]")
+          - replace_all_patterns(attributes, "value", "\\b(ghp_|gho_|ghs_|github_pat_|mat_|mul_|sk-)[A-Za-z0-9_-]{16,}", "[REDACTED]")
           - truncate_all(attributes, 4096)
       - context: spanevent
         statements:
           - replace_all_patterns(attributes, "value", "(?i)Bearer\\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]")
-          - replace_all_patterns(attributes, "value", "(ghp_|gho_|mat_|sk-)[A-Za-z0-9_-]+", "[REDACTED]")
+          - replace_all_patterns(attributes, "value", "\\b(ghp_|gho_|ghs_|github_pat_|mat_|mul_|sk-)[A-Za-z0-9_-]{16,}", "[REDACTED]")
           - truncate_all(attributes, 4096)
 
 exporters:
