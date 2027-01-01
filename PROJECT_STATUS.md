@@ -474,3 +474,9 @@ request. See `specs/rpc-protocol.md` for the v3 `0x43` contract.
 - Zero-HTTP OTLP default in V2 mode: `HydraLogging` disables OTLP sink unless endpoint explicitly set or `OTEL_SDK_DISABLED=false`.
 - Systemd user units added under `infra/systemd/`.
 - `dotnet build src/Hydra.sln -c Release` and `engines/llama-shim` build succeed; Tests.Shared and V2 Tests.Core pass.
+
+## HYDR-19 (Phase 1.5-2) — 2026-12-31
+
+- PR: https://github.com/ddvnguyen/hydra_infer/pull/857
+- Added BasaltPipeAdapter + BasaltModelFileReader/BasaltTokenizer and multi-engine/model routing; `dotnet build` 0 errors, Tests.Shared (79) + Tests.Core (637) pass; no GPU touched.
+- Basalt `--grammar` (`grammar=`/`gprompt=`) and `--vision` (`ENC`/`GENI`) are pass-through launch flags + capability bits; live exercise deferred to RTX 5060 Ti cutover follow-up.

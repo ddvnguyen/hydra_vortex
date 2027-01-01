@@ -19,7 +19,7 @@ public sealed class V2SchedulerService : IWorkerScheduler
     private readonly V2HeadRegistry _heads;
     private readonly AffinityRouter _router;
     private readonly IV2HeadControl _control;
-    private readonly CompatTuple _template;
+    private readonly CompatTuple _defaultTemplate;
     private readonly ILogger _log;
     private readonly object _routeGate = new();
     private static readonly TimeSpan QueueTimeout = TimeSpan.FromSeconds(120);
@@ -39,7 +39,7 @@ public sealed class V2SchedulerService : IWorkerScheduler
         _router = router;
         _control = control;
         _log = log;
-        _template = template ?? CompatTuple.Create(
+        _defaultTemplate = template ?? CompatTuple.Create(
             Environment.GetEnvironmentVariable("HYDRA_V2_ENGINE") ?? "llama-shim",
             Environment.GetEnvironmentVariable("HYDRA_V2_ENGINE_VERSION") ?? "abi1",
             Environment.GetEnvironmentVariable("HYDRA_V2_WEIGHTS_ID") ?? "Qwen3.5-9B-Q4_K_M.gguf",
@@ -62,22 +62,49 @@ public sealed class V2SchedulerService : IWorkerScheduler
     {
         var traceId = Guid.NewGuid().ToString("N");
 
-        // Zero-drift tokenization: exact GGUF vocab + GGUF-embedded chat template.
-        var tokens = _tokenizer.TokenizeChat(messages);
-        var hashes = BlockHashChain.Compute(tokens, _template.HashSeed, _template.BlockSize);
+        // Per-model routing: resolve the requested OpenAI model alias against
+        // the registered Heads' advertised model_alias/weights_id and select
+        // the matching engine pool.
+        var requestedModel = TryReadModel(request);
+        var compat = ResolveCompat(requestedModel);
+
+        // Text-prompt strategy for basalt (and other text_prompt engines): render
+        // the chat to UTF-8 prompt text and hash its bytes; GGUF models keep using
+        // VocabLlamaTokenizer token IDs.
+        string? promptText = null;
+        int[] tokens;
+        if (string.Equals(compat.Engine, "basalt", StringComparison.OrdinalIgnoreCase))
+        {
+            var sb = new StringBuilder();
+            foreach (var m in messages)
+            {
+                var role = m.TryGetValue("role", out var r) ? r?.ToString() ?? "user" : "user";
+                var content = m.TryGetValue("content", out var c) ? c?.ToString() ?? string.Empty : string.Empty;
+                sb.Append(role).Append(": ").Append(content).Append('\n');
+            }
+            promptText = sb.ToString();
+            var bytes = Encoding.UTF8.GetBytes(promptText);
+            tokens = bytes.Select(b => (int)b).ToArray();
+        }
+        else
+        {
+            tokens = _tokenizer.TokenizeChat(messages);
+        }
+        var hashes = BlockHashChain.Compute(tokens, compat.HashSeed, compat.BlockSize);
+        var promptTokens = string.IsNullOrEmpty(promptText) ? tokens : Array.Empty<int>();
         RoutingDecision decision;
         V2HeadInfo head;
         IDisposable lease;
         V2ExecResult result;
         while (true)
         {
-            (decision, head, lease) = await AcquireHeadAsync(hashes, tokens.Length, ct);
+            (decision, head, lease) = await AcquireHeadAsync(compat, hashes, tokens.Length, ct);
             try
             {
                 result = await _control.ExecuteAsync(new V2ExecRequest(
-                    traceId, traceId, head, decision.Compat, tokens, hashes,
+                    traceId, traceId, head, decision.Compat, promptTokens, hashes,
                     decision.RecomputeFromToken, maxTokens,
-                    ReadFloat(request, "temperature", 0.7f), ReadFloat(request, "top_p", 0.9f)), ct);
+                    ReadFloat(request, "temperature", 0.7f), ReadFloat(request, "top_p", 0.9f), promptText), ct);
                 break;
             }
             catch (V2HeadUnavailableException ex)
@@ -105,7 +132,8 @@ public sealed class V2SchedulerService : IWorkerScheduler
         LastDispatchedModel = decision.Compat.WeightsId;
         LastDispatchedModelName = decision.Compat.WeightsId;
         LastDispatchedModelQuant = decision.Compat.KvQuant;
-        LastDispatchedTokenizer = "gguf-vocab-only";
+        LastDispatchedTokenizer = string.Equals(decision.Compat.Engine, "basalt", StringComparison.OrdinalIgnoreCase)
+            ? "basalt-text-prompt" : "gguf-vocab-only";
         LastDispatchedModelCapabilities = 0;
 
         _log.Information(
@@ -207,18 +235,19 @@ public sealed class V2SchedulerService : IWorkerScheduler
     /// When every matching Head is full of our own work, wait for a slot.
     /// </summary>
     private async Task<(RoutingDecision, V2HeadInfo, IDisposable)> AcquireHeadAsync(
-        ulong[] hashes, int promptTokens, CancellationToken ct)
+        CompatTuple compat, ulong[] hashes, int promptTokens, CancellationToken ct)
     {
         var deadline = Environment.TickCount64 + (long)QueueTimeout.TotalMilliseconds;
         while (true)
         {
             lock (_routeGate)
             {
-                if (!_heads.AnyBusy(_template.Engine)
+                if (!_heads.AnyBusy(compat.Engine)
                     || _heads.Snapshot().Any(h => h.Healthy && h.FreeSlots > 0
-                        && string.Equals(h.Engine, _template.Engine, StringComparison.OrdinalIgnoreCase)))
+                        && string.Equals(h.Engine, compat.Engine, StringComparison.OrdinalIgnoreCase)
+                        && ModelMatches(h, compat)))
                 {
-                    var decision = _router.Route(_template, hashes, promptTokens, _heads, _template.BlockSize);
+                    var decision = _router.Route(compat, hashes, promptTokens, _heads, compat.BlockSize);
                     if (!_heads.TryGet(decision.HeadId, out var head))
                         throw new InvalidOperationException($"V2 Head '{decision.HeadId}' disappeared during routing");
                     return (decision, head, _heads.BeginDispatch(head.Id));
@@ -228,6 +257,53 @@ public sealed class V2SchedulerService : IWorkerScheduler
                 throw new TimeoutException($"no V2 Head slot became free within {QueueTimeout.TotalSeconds:F0}s");
             await Task.Delay(20, ct);
         }
+    }
+
+    private static string? TryReadModel(Dictionary<string, object> request)
+    {
+        foreach (var key in new[] { "model", "model_alias", "modelAlias" })
+        {
+            if (request.TryGetValue(key, out var v) && v is string s && !string.IsNullOrWhiteSpace(s))
+                return s.Trim();
+        }
+        return null;
+    }
+
+    private CompatTuple ResolveCompat(string? requestedModel)
+    {
+        if (string.IsNullOrWhiteSpace(requestedModel))
+            return _defaultTemplate;
+
+        // Find a registered Head advertising the requested alias/weights.
+        // Prefer healthy heads with free slots; never silently fall back to the
+        // default template for an explicitly requested (but unknown) model.
+        var candidates = _heads.Snapshot().Where(h =>
+            (string.Equals(h.ModelAlias, requestedModel, StringComparison.OrdinalIgnoreCase) ||
+             string.Equals(h.WeightsId, requestedModel, StringComparison.OrdinalIgnoreCase))).ToList();
+        var match = candidates.FirstOrDefault(h => h.Healthy && h.FreeSlots > 0)
+            ?? candidates.FirstOrDefault();
+        if (match is null)
+            throw new InvalidOperationException($"no registered head advertises model '{requestedModel}'");
+
+        var engine = string.IsNullOrWhiteSpace(match.Engine) ? _defaultTemplate.Engine : match.Engine;
+        var version = string.IsNullOrWhiteSpace(match.EngineVersion) ? _defaultTemplate.Version : match.EngineVersion;
+        var weights = !string.IsNullOrWhiteSpace(match.WeightsId) ? match.WeightsId!
+            : (!string.IsNullOrWhiteSpace(match.ModelAlias) ? match.ModelAlias! : requestedModel!);
+        var kvQuant = string.IsNullOrWhiteSpace(match.KvQuant) ? _defaultTemplate.KvQuant : match.KvQuant!;
+        return CompatTuple.Create(engine, version, weights, kvQuant, _defaultTemplate.BlockSize);
+    }
+
+    private static bool ModelMatches(V2HeadInfo head, CompatTuple compat)
+    {
+        if (string.IsNullOrWhiteSpace(head.WeightsId) && string.IsNullOrWhiteSpace(head.ModelAlias))
+            return true; // legacy heads: accept any template
+        if (!string.IsNullOrWhiteSpace(head.WeightsId) &&
+            string.Equals(head.WeightsId, compat.WeightsId, StringComparison.OrdinalIgnoreCase))
+            return true;
+        if (!string.IsNullOrWhiteSpace(head.ModelAlias) &&
+            string.Equals(head.ModelAlias, compat.WeightsId, StringComparison.OrdinalIgnoreCase))
+            return true;
+        return false;
     }
 
     public Task<object> MigrateSessionAsync(string sessionId, string targetNodeName, CancellationToken ct) =>

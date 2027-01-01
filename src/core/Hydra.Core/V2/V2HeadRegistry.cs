@@ -13,7 +13,12 @@ public sealed record V2HeadInfo(
     string? Host = null,
     int RpcPort = 0,
     string? SocketPath = null,
-    string? Endpoint = null);
+    string? Endpoint = null,
+    string? ModelAlias = null,
+    string? WeightsId = null,
+    string? KvQuant = null,
+    int MaxSlots = 0,
+    uint Capabilities = 0);
 
 /// <summary>
 /// Live Heads. Main is the only dispatcher, so between heartbeats the free-slot

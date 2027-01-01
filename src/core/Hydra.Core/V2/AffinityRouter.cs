@@ -34,7 +34,10 @@ public sealed class AffinityRouter
     {
         var candidates = heads.Snapshot()
             .Where(h => h.Healthy && h.FreeSlots > 0
-                        && string.Equals(h.Engine, template.Engine, StringComparison.OrdinalIgnoreCase))
+                        && string.Equals(h.Engine, template.Engine, StringComparison.OrdinalIgnoreCase)
+                        && (string.IsNullOrWhiteSpace(h.WeightsId) && string.IsNullOrWhiteSpace(h.ModelAlias)
+                            || string.Equals(h.WeightsId, template.WeightsId, StringComparison.OrdinalIgnoreCase)
+                            || string.Equals(h.ModelAlias, template.WeightsId, StringComparison.OrdinalIgnoreCase)))
             .ToArray();
         if (candidates.Length == 0)
             throw new InvalidOperationException(
