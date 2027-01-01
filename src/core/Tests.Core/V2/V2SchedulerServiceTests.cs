@@ -133,6 +133,52 @@ public sealed class V2SchedulerServiceTests
             scheduler.TrySwapQuantAsync("head", "Q4_K_M", ".*", "t", default));
     }
 
+    [Fact]
+    public void EvictSlot_Invalidates_Stale_PrefixDirectory_Bindings()
+    {
+        var (scheduler, dir, _, _, _) = Build();
+        var request = new Dictionary<string, object>();
+
+        _ = scheduler.SubmitAsync(request, Messages("turn 1"), "s-1", 300, 32, null, default)
+            .GetAwaiter().GetResult();
+        Assert.Equal(3, dir.EntryCount);
+
+        var affected = scheduler.EvictSlot("head-3060", 7);
+        Assert.Equal(3, affected);
+
+        var compat = V2Fixtures.Template();
+        var hashes = BlockHashChain.Compute(V2Fixtures.Tokens(300), compat.HashSeed);
+        foreach (var h in hashes)
+            Assert.All(dir.Lookup(compat, h), e => Assert.True(e.Evicted));
+    }
+
+    [Fact]
+    public async Task EvictSlotAsync_Invalidates_Stale_PrefixDirectory_Bindings()
+    {
+        var (scheduler, dir, _, _, _) = Build();
+        var request = new Dictionary<string, object>();
+
+        await scheduler.SubmitAsync(request, Messages("turn 1"), "s-1", 300, 32, null, default);
+        var affected = await scheduler.EvictSlotAsync("head-3060", 7, default);
+        Assert.Equal(3, affected);
+    }
+
+    [Fact]
+    public async Task Exec_Result_With_EvictedSlot_Equal_SlotId_Does_Not_Tombstone_Newly_Bound_Blocks()
+    {
+        var (scheduler, dir, _, control, _) = Build();
+        control.SlotId = 7;
+        control.EvictedSlot = 7; // LRU replaced the same slot id
+
+        var request = new Dictionary<string, object>();
+        await scheduler.SubmitAsync(request, Messages("turn 1"), "s-1", 300, 32, null, default);
+
+        var compat = V2Fixtures.Template();
+        var hashes = BlockHashChain.Compute(V2Fixtures.Tokens(300), compat.HashSeed);
+        foreach (var h in hashes)
+            Assert.All(dir.Lookup(compat, h), e => Assert.False(e.Evicted));
+    }
+
     private static async IAsyncEnumerable<byte[]> OneChunk(
         [EnumeratorCancellation] CancellationToken ct = default)
     {

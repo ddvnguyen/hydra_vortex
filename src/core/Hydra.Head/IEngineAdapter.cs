@@ -7,7 +7,7 @@ namespace Hydra.Head;
 public readonly record struct EngineToken(TokenEventPayload Event, ReadOnlyMemory<byte> Text);
 
 /// <summary>What the engine decided when it accepted a request.</summary>
-public readonly record struct EngineExecInfo(int SlotId, int CachedTokens);
+public readonly record struct EngineExecInfo(int SlotId, int CachedTokens, int EvictedSlot = -1);
 
 /// <summary>
 /// Engine adapter boundary for Hydra.Head workers.
@@ -33,6 +33,12 @@ public interface IEngineAdapter : IAsyncDisposable
 
     /// <summary>Check if the engine is healthy and ready.</summary>
     bool IsHealthy { get; }
+
+    /// <summary>Configured slot count reported by the engine (ENGINE_INFO), fallback 4.</summary>
+    Task<int> GetSlotsAsync(CancellationToken ct) => Task.FromResult(4);
+
+    /// <summary>Evict a cache slot in the underlying engine (best-effort; no-op for adapters without slot state).</summary>
+    Task EvictSlotAsync(int slotId, CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>The engine could not be reached, so the request never started and is

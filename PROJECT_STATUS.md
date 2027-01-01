@@ -466,3 +466,11 @@ request. See `specs/rpc-protocol.md` for the v3 `0x43` contract.
 - **Head-to-head decision (arm111, 102-shape + `V=q5_1`, vs arm090, the current production pin)** under identical `multiturn-growth-test.sh` (10 turns, ~4000 new prompt tokens/turn, growing to ~33-34K depth): arm111 delivers genuine 2/3-way concurrent decode at 15-20 tok/s/session; arm090 (`parallel=1`) serializes concurrent sessions behind one slot at ~8-12 tok/s/session with 2× longer per-turn walls (same "overlap" flag reported by the harness in both cases, but arm090's is queue time-slicing, not real concurrent decode).
 - **Verdict: choose by workload pattern, not a single winner.** Concurrent-growth workloads (2-3 simultaneous sessions actively growing past 30K context) → use the 102/111 shape. Rotational turn-taking (one session live, others idle, fast-return on resume) → **arm090 stays the pin** — its 18×-faster-idle-return design (validated 2026-08-29, 3-agent/6-turn production test, 0 evictions) is a different mechanism than 111's shape and is not invalidated by this test. `docker-compose.baseline.yml` DEFAULT PIN is unchanged (still arm090); no production cutover made — this is a documented option for a different use case, pending a decision on whether to add the 102/111 shape as a selectable second profile.
 - Detail: `docs/investigations/740-results-report.md` (arms 106-114 + "Arm 111 vs 090" head-to-head section).
+
+## HYDR-20 V2 Hardening (Stage 1)
+
+- Head auto-reconnect: `V2HeadRegistry.Heartbeat` returns bool; StoreServer returns NotFound for unknown heads; HydraHeadWorker reconnects/re-registers on NotFound or transport error.
+- SLOT_EVICT: llama-shim implements 0x56 (clears slot KV/checkpoints), ENGINE_INFO includes `slots`; EXEC meta reports `evicted_slot`; Head/Core dispatch wired; `PrefixDirectory`/`V2SchedulerService` invalidate stale bindings.
+- Zero-HTTP OTLP default in V2 mode: `HydraLogging` disables OTLP sink unless endpoint explicitly set or `OTEL_SDK_DISABLED=false`.
+- Systemd user units added under `infra/systemd/`.
+- `dotnet build src/Hydra.sln -c Release` and `engines/llama-shim` build succeed; Tests.Shared and V2 Tests.Core pass.

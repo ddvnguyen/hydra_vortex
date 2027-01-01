@@ -40,55 +40,37 @@ public sealed class AffinityRouter
             throw new InvalidOperationException(
                 $"no healthy V2 Head with free slots for engine '{template.Engine}'");
 
-        (string Id, int Matched, long LastTs, CompatTuple Compat)? best = null;
-        foreach (var head in candidates)
+        var matchCandidates = new PrefixMatchCandidate[candidates.Length];
+        for (var i = 0; i < candidates.Length; i++)
         {
-            var compat = template.WithEngine(head.Engine, head.EngineVersion);
-            var matched = 0;
-            long lastTs = 0;
-            foreach (var hash in blockHashes)
-            {
-                var entry = _directory.Lookup(compat, hash)
-                    .FirstOrDefault(e => e.HeadId == head.Id && !e.Evicted);
-                if (entry is null) break;
-                matched++;
-                lastTs = entry.TimestampMs;
-            }
-
-            if (best is null || matched > best.Value.Matched
-                || (matched == best.Value.Matched && lastTs > best.Value.LastTs)
-                || (matched == best.Value.Matched && lastTs == best.Value.LastTs
-                    && string.CompareOrdinal(head.Id, best.Value.Id) < 0))
-                best = (head.Id, matched, lastTs, compat);
+            var head = candidates[i];
+            matchCandidates[i] = new PrefixMatchCandidate(
+                head.Id, template.WithEngine(head.Engine, head.EngineVersion));
         }
 
-        if (best!.Value.Matched > 0)
+        var match = _directory.MatchLongestPrefix(matchCandidates, blockHashes);
+        if (match.MatchedBlocks > 0)
         {
-            var recompute = Math.Min(promptTokens, best.Value.Matched * blockSize);
-            return new RoutingDecision(best.Value.Id, best.Value.Compat,
-                best.Value.Matched, recompute, "prefix_hit", false);
+            var recompute = Math.Min(promptTokens, match.MatchedBlocks * blockSize);
+            return new RoutingDecision(match.BestHeadId!, match.BestCompat!,
+                match.MatchedBlocks, recompute, "prefix_hit", false);
         }
 
-        // No live prefix: detect a tombstoned prefix so we can recompute only
-        // the suffix instead of the whole prompt.
-        var evictedAt = -1;
-        foreach (var head in candidates)
+        var fallback = candidates[0];
+        var fallbackCompat = matchCandidates[0].Compat;
+        for (var i = 1; i < candidates.Length; i++)
         {
-            var headCompat = template.WithEngine(head.Engine, head.EngineVersion);
-            for (var i = 0; i < blockHashes.Count; i++)
+            var candidate = candidates[i];
+            if (candidate.FreeSlots > fallback.FreeSlots
+                || (candidate.FreeSlots == fallback.FreeSlots
+                    && string.CompareOrdinal(candidate.Id, fallback.Id) < 0))
             {
-                if (!_directory.Lookup(headCompat, blockHashes[i])
-                        .Any(e => e.HeadId == head.Id && e.Evicted)) continue;
-                if (evictedAt < 0 || i < evictedAt) evictedAt = i;
-                break;
+                fallback = candidate;
+                fallbackCompat = matchCandidates[i].Compat;
             }
         }
 
-        var fallback = candidates
-            .OrderByDescending(h => h.FreeSlots)
-            .ThenBy(h => h.Id, StringComparer.Ordinal)
-            .First();
-        var fallbackCompat = template.WithEngine(fallback.Engine, fallback.EngineVersion);
+        var evictedAt = match.EarliestEvictedBlock;
         var recomputeFrom = evictedAt >= 0
             ? Math.Min(promptTokens, evictedAt * blockSize)
             : 0;

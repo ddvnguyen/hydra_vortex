@@ -1,0 +1,19 @@
+[Unit]
+Description=Hydra V2 Core (V2 scheduler, zero-HTTP default)
+After=network.target
+
+[Service]
+Type=simple
+Environment=HYDRA_V2_ENABLED=true
+Environment=HYDRA_COORD_PORT=9000
+Environment=HYDRA_STORE_PORT=9500
+# CPU pinning example: taskset -c 0-3
+ExecStart=/usr/bin/taskset -c 0-3 /opt/hydra/bin/Hydra.Core
+Restart=on-failure
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=hydra-core-v2
+
+[Install]
+WantedBy=default.target

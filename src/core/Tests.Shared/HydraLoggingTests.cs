@@ -86,6 +86,73 @@ public class HydraLoggingTests
     }
 
     [Fact]
+    public void OtlpSinkEnabled_V2_Default_Is_False()
+    {
+        var prevV2 = Environment.GetEnvironmentVariable("HYDRA_V2_ENABLED");
+        var prevSdk = Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED");
+        var prevEp = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+        try
+        {
+            Environment.SetEnvironmentVariable("HYDRA_V2_ENABLED", "true");
+            Environment.SetEnvironmentVariable("OTEL_SDK_DISABLED", null);
+            Environment.SetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", null);
+            Assert.False(HydraLogging.OtlpSinkEnabled);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HYDRA_V2_ENABLED", prevV2);
+            Environment.SetEnvironmentVariable("OTEL_SDK_DISABLED", prevSdk);
+            Environment.SetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", prevEp);
+        }
+    }
+
+    [Fact]
+    public void OtlpSinkEnabled_SdkDisabled_True_Overrides_Endpoint()
+    {
+        var prevV2 = Environment.GetEnvironmentVariable("HYDRA_V2_ENABLED");
+        var prevSdk = Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED");
+        var prevEp = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+        try
+        {
+            Environment.SetEnvironmentVariable("HYDRA_V2_ENABLED", "true");
+            Environment.SetEnvironmentVariable("OTEL_SDK_DISABLED", "true");
+            Environment.SetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://example:4318");
+            Assert.False(HydraLogging.OtlpSinkEnabled);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HYDRA_V2_ENABLED", prevV2);
+            Environment.SetEnvironmentVariable("OTEL_SDK_DISABLED", prevSdk);
+            Environment.SetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", prevEp);
+        }
+    }
+
+    [Fact]
+    public void OtlpSinkEnabled_Explicit_Endpoint_Or_SdkDisabled_False_Enables()
+    {
+        var prevV2 = Environment.GetEnvironmentVariable("HYDRA_V2_ENABLED");
+        var prevSdk = Environment.GetEnvironmentVariable("OTEL_SDK_DISABLED");
+        var prevEp = Environment.GetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT");
+        try
+        {
+            Environment.SetEnvironmentVariable("HYDRA_V2_ENABLED", "true");
+            Environment.SetEnvironmentVariable("OTEL_SDK_DISABLED", null);
+            Environment.SetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", "http://example:4318");
+            Assert.True(HydraLogging.OtlpSinkEnabled);
+
+            Environment.SetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", null);
+            Environment.SetEnvironmentVariable("OTEL_SDK_DISABLED", "false");
+            Assert.True(HydraLogging.OtlpSinkEnabled);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("HYDRA_V2_ENABLED", prevV2);
+            Environment.SetEnvironmentVariable("OTEL_SDK_DISABLED", prevSdk);
+            Environment.SetEnvironmentVariable("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT", prevEp);
+        }
+    }
+
+    [Fact]
     public void ServiceVersion_Defaults_To_Unknown_When_Missing()
     {
         // InformationalVersion defaults to "0.0.0" if the

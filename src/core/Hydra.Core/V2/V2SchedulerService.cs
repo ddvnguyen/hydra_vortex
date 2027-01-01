@@ -96,6 +96,8 @@ public sealed class V2SchedulerService : IWorkerScheduler
         }
 
         // Only metadata is recorded in Main; the KV stays resident on the Head.
+        if (result.EvictedSlot >= 0)
+            _directory.EvictSlot(head.Id, result.EvictedSlot);
         _directory.BindSlot(decision.Compat, hashes, head.Id, result.SlotId,
             DateTimeOffset.UtcNow.ToUnixTimeMilliseconds());
 
@@ -236,6 +238,23 @@ public sealed class V2SchedulerService : IWorkerScheduler
         var affected = _directory.EvictHead(nodeName);
         _log.Information("v2_evict Session={Session} Head={Head} Blocks={Blocks}", sessionId, nodeName, affected);
         return Task.CompletedTask;
+    }
+
+    public int EvictSlot(string headId, int slotId)
+    {
+        var affected = _directory.EvictSlot(headId, slotId);
+        _log.Information("v2_evict_slot Head={Head} Slot={Slot} Blocks={Blocks}", headId, slotId, affected);
+        return affected;
+    }
+
+    public async Task<int> EvictSlotAsync(string headId, int slotId, CancellationToken ct = default)
+    {
+        if (_heads.TryGet(headId, out var head))
+        {
+            try { await _control.EvictSlotAsync(head, slotId, ct); }
+            catch (Exception ex) { _log.Warning("v2_evict_slot_control_failed Head={Head} Slot={Slot} Error={Error}", headId, slotId, ex.Message); }
+        }
+        return EvictSlot(headId, slotId);
     }
 
     public async Task RunAsync(CancellationToken ct)
