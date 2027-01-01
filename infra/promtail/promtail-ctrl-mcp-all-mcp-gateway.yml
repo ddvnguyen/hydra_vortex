@@ -1,20 +1,13 @@
 # M-1302: Promtail config for ctrl-mcp (10.10.10.60) to ship
 # all-mcp-gateway.service journald logs to Loki on ctrl-obs (10.10.10.30:3100).
 #
-# Deploy (manual, after M-1287 SSH ACL grant allows access to ctrl-mcp):
-#   1. Copy to ctrl-mcp: /etc/promtail/promtail-all-mcp-gateway.yml
-#   2. Run promtail as a service pointing at this config, e.g.:
-#        promtail -config.file=/etc/promtail/promtail-all-mcp-gateway.yml
-#      or install the distro package / container with this config mounted.
-#   3. Ensure promtail can read the systemd journal (root or systemd-journal group).
+# Installed on ctrl-mcp (from server-01: `incus exec ctrl-mcp -- ...`):
+#   /usr/local/bin/promtail                      grafana/loki v3.5.5 linux-amd64 (verify SHA256SUMS)
+#   /etc/promtail/promtail-all-mcp-gateway.yml   this file
+#   /etc/systemd/system/promtail-all-mcp-gateway.service   infra/promtail/promtail-all-mcp-gateway.service
+#   systemctl daemon-reload && systemctl enable --now promtail-all-mcp-gateway
 #
 # SECURITY: pipeline_stages redact secrets BEFORE push. Do not remove/relax them.
-# Redacted: Authorization header values, Bearer tokens, Cf-Access-Jwt-Assertion,
-# X-Goog-Api-Key, STITCH_API_KEY. Also redacts common key=value / JSON forms.
-#
-# Access dependency (M-1287): tailnet SSH as ddvnguyen to server-01/ctrl-mcp is
-# currently refused pending Owner ACL grant. This PR lands the config; live
-# promtail install on ctrl-mcp is blocked until that grant is in place.
 
 server:
   http_listen_port: 9080
