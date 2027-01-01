@@ -395,4 +395,114 @@ public sealed class StoreMetadataTests : IAsyncLifetime
         Assert.False(await _meta.HasChunkAsync("reconcile_test"));
         Assert.True(await _meta.HasChunkAsync("reconcile_keep"));
     }
+
+    [Fact]
+    public async Task GetExistingChunkHashes_EmptyInput_ReturnsEmpty()
+    {
+        var result = await _meta!.GetExistingChunkHashesAsync([]);
+        Assert.Empty(result);
+    }
+
+    [Fact]
+    public async Task GetExistingChunkHashes_ReturnsOnlyExistingSubset()
+    {
+        await _meta!.RegisterChunksAsync([
+            ("batch_exist_a", 128),
+            ("batch_exist_b", 256),
+        ]);
+
+        var found = await _meta.GetExistingChunkHashesAsync(
+            ["batch_exist_a", "batch_missing_1", "batch_exist_b", "batch_missing_2"]);
+
+        Assert.Equal(2, found.Count);
+        Assert.Contains("batch_exist_a", found);
+        Assert.Contains("batch_exist_b", found);
+        Assert.DoesNotContain("batch_missing_1", found);
+        Assert.DoesNotContain("batch_missing_2", found);
+    }
+
+    [Fact]
+    public async Task RegisterChunks_EmptyInput_DoesNotThrow()
+    {
+        await _meta!.RegisterChunksAsync([]);
+    }
+
+    [Fact]
+    public async Task RegisterChunks_DuplicateHashesInBatchAndExisting_InsertsWithoutError()
+    {
+        await _meta!.RegisterChunkAsync("batch_preexisting", 64);
+
+        await _meta.RegisterChunksAsync([
+            ("batch_preexisting", 64),
+            ("batch_dup", 512),
+            ("batch_dup", 512),
+            ("batch_unique", 1024),
+        ]);
+
+        var found = await _meta.GetExistingChunkHashesAsync(
+            ["batch_preexisting", "batch_dup", "batch_unique"]);
+        Assert.Equal(3, found.Count);
+    }
+
+    [Fact]
+    public async Task DeleteChunks_EmptyInput_DoesNotThrow()
+    {
+        await _meta!.DeleteChunksAsync([]);
+    }
+
+    [Fact]
+    public async Task DeleteChunks_WithSessionChunksReferences_DeletesBothTables()
+    {
+        await _meta!.RegisterChunksAsync([
+            ("del_a", 128),
+            ("del_b", 256),
+            ("keep_c", 512),
+        ]);
+        await _meta.UpsertManifestAsync("sess_del_batch", 10, 896, [
+            new ChunkRef(0, "del_a", 128),
+            new ChunkRef(1, "del_b", 256),
+            new ChunkRef(2, "keep_c", 512),
+        ]);
+
+        await _meta.DeleteChunksAsync(["del_a", "del_b"]);
+
+        Assert.False(await _meta.HasChunkAsync("del_a"));
+        Assert.False(await _meta.HasChunkAsync("del_b"));
+        Assert.True(await _meta.HasChunkAsync("keep_c"));
+
+        var manifest = await _meta.GetManifestAsync("sess_del_batch");
+        Assert.NotNull(manifest);
+        Assert.Single(manifest.Chunks);
+        Assert.Equal("keep_c", manifest.Chunks[0].Hash);
+    }
+
+    [Fact]
+    public async Task GetRecentSessionSummaries_ReturnsOrderedSummariesWithLimit()
+    {
+        await _meta!.RegisterChunksAsync([
+            ("sum_c1", 100),
+            ("sum_c2", 200),
+            ("sum_c3", 300),
+        ]);
+
+        await _meta.UpsertManifestAsync("sess_sum_1", 11, 1000, [new ChunkRef(0, "sum_c1", 100)]);
+        await _meta.UpsertManifestAsync("sess_sum_2", 22, 2000, [new ChunkRef(0, "sum_c2", 200)]);
+        await _meta.UpsertManifestAsync("sess_sum_3", 33, 3000, [new ChunkRef(0, "sum_c3", 300)]);
+
+        await using (var conn = await _meta.DataSource.OpenConnectionAsync())
+        await using (var cmd = conn.CreateCommand())
+        {
+            cmd.CommandText = """
+                UPDATE sessions SET updated_at = now() - interval '3 minutes' WHERE session_id = 'sess_sum_1';
+                UPDATE sessions SET updated_at = now() - interval '2 minutes' WHERE session_id = 'sess_sum_2';
+                UPDATE sessions SET updated_at = now() - interval '1 minute'  WHERE session_id = 'sess_sum_3';
+                """;
+            await cmd.ExecuteNonQueryAsync();
+        }
+
+        var summaries = await _meta.GetRecentSessionSummariesAsync(2);
+        Assert.Equal(2, summaries.Count);
+        Assert.Equal(("sess_sum_3", 33, 3000L), summaries[0]);
+        Assert.Equal(("sess_sum_2", 22, 2000L), summaries[1]);
+    }
 }
