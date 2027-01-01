@@ -1,0 +1,16 @@
+[Unit]
+Description=Promtail: ship all-mcp-gateway journal to ctrl-obs Loki (M-1302)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/promtail -config.file=/etc/promtail/promtail-all-mcp-gateway.yml
+DynamicUser=yes
+SupplementaryGroups=systemd-journal
+StateDirectory=promtail
+MemoryMax=128M
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
