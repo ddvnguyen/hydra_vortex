@@ -31,6 +31,12 @@ public interface IWorkerScheduler
     public string? LastDispatchedModelQuant { get; }
     /// <summary>Capabilities bitmask of the model that served the most recent request (#470).</summary>
     public uint LastDispatchedModelCapabilities { get; }
+    /// <summary>
+    /// Whether the scheduler consumes estimatedTokens, prefixHash, and systemPromptTokens
+    /// from Router.SummarizeMessages. V1 requires them for routing and prefix caching;
+    /// V2 tokenizes directly with the native GGUF vocab and ignores them.
+    /// </summary>
+    bool RequiresMessageSummary => true;
     Task<object> SubmitAsync(Dictionary<string, object> request, List<Dictionary<string, object>> messages, string sessionId, int estimatedTokens, int maxTokens, string? prefixHash, CancellationToken ct, int systemPromptTokens = 0);
     Task<object> MigrateSessionAsync(string sessionId, string targetNodeName, CancellationToken ct);
     Task EvictWarmSessionAsync(string sessionId, string nodeName, CancellationToken ct);

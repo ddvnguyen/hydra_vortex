@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Mvc;
@@ -72,7 +73,26 @@ public class CompletionsController : ControllerBase
 			return UnprocessableEntity(new { error = "messages is required" });
 		}
 
-		var messages = JsonSerializer.Deserialize<List<Dictionary<string, object>>>(msgsEl.GetRawText(), _jsonOpts) ?? [];
+		if (msgsEl.ValueKind != JsonValueKind.Array)
+		{
+			return UnprocessableEntity(new { error = "messages must be a JSON array" });
+		}
+
+		var messages = new List<Dictionary<string, object>>(msgsEl.GetArrayLength());
+		foreach (var msgEl in msgsEl.EnumerateArray())
+		{
+			if (msgEl.ValueKind != JsonValueKind.Object)
+			{
+				return UnprocessableEntity(new { error = "each message must be a JSON object" });
+			}
+
+			var msgDict = new Dictionary<string, object>();
+			foreach (var prop in msgEl.EnumerateObject())
+			{
+				msgDict[prop.Name] = prop.Value.Clone();
+			}
+			messages.Add(msgDict);
+		}
 		Log.Information("event=chat_completions_messages_deserialized trace_id={TraceId} elapsed_ms={ElapsedMs} message_count={MessageCount} tools_present={ToolsPresent}",
 			traceId, sw.ElapsedMilliseconds, messages.Count, body.ContainsKey("tools"));
 
@@ -100,23 +120,38 @@ public class CompletionsController : ControllerBase
 		// Strip internal fields before forwarding to llama-server
 		body.Remove("session_id");
 
-		// Single pass: derive session ID, token estimate, and prefix hash
-		var summary = Router.SummarizeMessages(messages);
-		if (sessionId == null)
+		int estimatedTokens = 0;
+		string? prefixHash = null;
+		int systemPromptTokens = 0;
+		if (_scheduler.RequiresMessageSummary)
 		{
-			// Per-request salt: ensure unique session IDs for identical requests
-			// when no session_id is provided by the client.
-			var salt = $"|{Environment.CurrentManagedThreadId}|{System.Diagnostics.Stopwatch.GetTimestamp()}";
-			sessionId = $"sess_{Convert.ToHexStringLower(
-				System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(summary.SessionId[5..] + salt)))[..24]}";
+			// Single pass: derive session ID (only when needed), token estimate, and prefix hash
+			var summary = Router.SummarizeMessages(messages, computeSessionId: sessionId is null);
+			estimatedTokens = summary.EstimatedTokens;
+			prefixHash = summary.PrefixHash;
+			systemPromptTokens = summary.SystemPromptTokens;
+			if (sessionId == null)
+			{
+				// Per-request salt: ensure unique session IDs for identical requests
+				// when no session_id is provided by the client.
+				var salt = $"|{Environment.CurrentManagedThreadId}|{Stopwatch.GetTimestamp()}";
+				sessionId = $"sess_{Convert.ToHexStringLower(
+					SHA256.HashData(Encoding.UTF8.GetBytes(summary.SessionId[5..] + salt)))[..24]}";
+			}
+		}
+		else if (sessionId == null)
+		{
+			Span<byte> randomBytes = stackalloc byte[12];
+			RandomNumberGenerator.Fill(randomBytes);
+			sessionId = $"sess_{Convert.ToHexStringLower(randomBytes)}";
 		}
 		Log.Information("event=chat_completions_summarized trace_id={TraceId} elapsed_ms={ElapsedMs} estimated_tokens={EstimatedTokens} system_prompt_tokens={SystemPromptTokens} session_id={SessionId}",
-			traceId, sw.ElapsedMilliseconds, summary.EstimatedTokens, summary.SystemPromptTokens, sessionId);
+			traceId, sw.ElapsedMilliseconds, estimatedTokens, systemPromptTokens, sessionId);
 
 		try
 		{
 			Log.Information("event=chat_completions_submit_start trace_id={TraceId} elapsed_ms={ElapsedMs}", traceId, sw.ElapsedMilliseconds);
-			var result = await _scheduler.SubmitAsync(body, messages, sessionId, summary.EstimatedTokens, maxTokens, summary.PrefixHash, ct, summary.SystemPromptTokens);
+			var result = await _scheduler.SubmitAsync(body, messages, sessionId, estimatedTokens, maxTokens, prefixHash, ct, systemPromptTokens);
 			Log.Information("event=chat_completions_submit_returned trace_id={TraceId} elapsed_ms={ElapsedMs} is_stream={IsStream}",
 				traceId, sw.ElapsedMilliseconds, result is IAsyncEnumerable<byte[]>);
 			if (result is IAsyncEnumerable<byte[]> stream)

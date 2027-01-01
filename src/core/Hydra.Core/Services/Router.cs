@@ -26,10 +26,11 @@ public static class Router
 	);
 
 	public static MessageSummary SummarizeMessages(
-		List<Dictionary<string, object>> messages)
+		List<Dictionary<string, object>> messages,
+		bool computeSessionId = true)
 	{
 		var sw = Stopwatch.StartNew();
-		StringBuilder sb = new();
+		StringBuilder? sb = computeSessionId ? new() : null;
 		int tokenCount = 0;
 		string? prefixHash = null;
 		int systemPromptTokens = 0;
@@ -40,10 +41,13 @@ public static class Router
 			var role = m.GetValueOrDefault("role")?.ToString() ?? "";
 			var content = m.GetValueOrDefault("content")?.ToString() ?? "";
 
-			sb.Append(role);
-			sb.Append(':');
-			sb.Append(content);
-			sb.Append('\n');
+			if (sb is not null)
+			{
+				sb.Append(role);
+				sb.Append(':');
+				sb.Append(content);
+				sb.Append('\n');
+			}
 
 			var msgSw = Stopwatch.StartNew();
 			var tokens = Tokenizer.CountTokens(content);
@@ -68,8 +72,9 @@ public static class Router
 		// Deterministic: session ID is purely a function of message content.
 		// Per-request salt (for unique session IDs on identical messages) is applied
 		// by the request-routing caller (CoordinatorControllers), not here.
-		var sessionId = $"sess_{Convert.ToHexStringLower(
-			SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())))[..24]}";
+		var sessionId = sb is not null
+			? $"sess_{Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())))[..24]}"
+			: string.Empty;
 
 		if (sw.ElapsedMilliseconds > 200)
 		{
@@ -90,13 +95,13 @@ public static class Router
 		List<Dictionary<string, object>> messages,
 		double charsPerToken = 4.0)
 	{
-		return SummarizeMessages(messages).EstimatedTokens;
+		return SummarizeMessages(messages, computeSessionId: false).EstimatedTokens;
 	}
 
 	public static string? ComputePrefixHash(
 		List<Dictionary<string, object>> messages)
 	{
-		return SummarizeMessages(messages).PrefixHash;
+		return SummarizeMessages(messages, computeSessionId: false).PrefixHash;
 	}
 
 	[Obsolete("Use AutoRouter.Resolve instead")]
