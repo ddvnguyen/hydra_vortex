@@ -35,7 +35,7 @@ from uuid import uuid4
 
 import httpx
 
-from tests.bench.harness import BenchmarkHarness, Report
+from tests.bench.harness import BenchmarkHarness
 
 # 2K context, 200 tokens — long enough to keep the stream open across
 # the abrupt-close window.

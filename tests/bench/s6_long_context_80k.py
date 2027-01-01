@@ -23,13 +23,7 @@ Usage:
 
 from __future__ import annotations
 
-import asyncio
-import json
-import os
-import time
-from uuid import uuid4
-
-from tests.bench.harness import BenchmarkHarness, cli_entrypoint
+from tests.bench.harness import cli_entrypoint
 
 # 80K context, 200 tokens — the S6 baseline shape.
 SYSTEM_PROMPT = (

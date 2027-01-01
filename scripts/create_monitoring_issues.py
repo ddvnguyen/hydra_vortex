@@ -128,7 +128,6 @@ def main() -> None:
 
         labels = alert.get("labels", {})
         severity = labels.get("severity", "info")
-        component = labels.get("component", "")
 
         gh_labels = ["monitoring", "auto-created"]
         if severity == "critical":

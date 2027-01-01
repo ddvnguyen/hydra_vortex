@@ -30,12 +30,11 @@ import argparse
 import asyncio
 import json
 import os
-import time
 from uuid import uuid4
 
 import httpx
 
-from tests.bench.harness import BenchmarkHarness, Report, percentile
+from tests.bench.harness import BenchmarkHarness, percentile
 
 # 2K context — turn 1 (cold prefill).
 SYSTEM_PROMPT = (

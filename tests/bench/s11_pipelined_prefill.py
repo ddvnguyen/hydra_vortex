@@ -28,9 +28,8 @@ import asyncio
 import json
 import os
 import time
-from uuid import uuid4
 
-from tests.bench.harness import BenchmarkHarness, Report, percentile
+from tests.bench.harness import BenchmarkHarness, percentile
 
 # 4K context, 200 tokens — the pipelined-prefill candidate workload.
 SYSTEM_PROMPT = (

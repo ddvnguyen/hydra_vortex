@@ -30,7 +30,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
-import os
 import struct
 import sys
 import time
@@ -562,14 +561,13 @@ async def cap5_metadata(
 ) -> CapResult:
     """Cap 5: metadata — INFO 0x41 (engine) vs STATE_META 0x32 (legacy) agree."""
     body = _small_request_body(seed=seed)
-    payload = json.dumps(body).encode()
     engine_meta: dict[str, Any] = {}
     legacy_meta: dict[str, Any] = {}
 
     if legacy_base is not None:
         # Prefill first so STATE_META has n_past > 0
         legacy_chat = dict(body); legacy_chat["max_tokens"] = 0
-        status, resp, _ = http_post_json(f"{legacy_base}/v1/chat/completions", legacy_chat)
+        status, _, _ = http_post_json(f"{legacy_base}/v1/chat/completions", legacy_chat)
         if status == 200:
             slot_status, slot_body, _ = http_get(f"{legacy_base}/slots/{slot}/state/meta")
             if slot_status == 200:
