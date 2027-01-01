@@ -28,13 +28,8 @@ infra:
   prometheus:
     host: 10.0.0.1
     port: 9091
-  loki:
-    url: http://10.0.0.1:3100
 
 services:
-  promtail:
-    enabled: true
-    binary: /usr/local/bin/promtail
   node_exporter:
     enabled: true
     binary: /usr/local/bin/node_exporter
@@ -115,13 +110,7 @@ services:
 	if cfg.Infra.Prometheus.Host != "10.0.0.1" {
 		t.Errorf("expected global prometheus host, got %s", cfg.Infra.Prometheus.Host)
 	}
-	if cfg.Infra.Loki.URL != "http://10.0.0.1:3100" {
-		t.Errorf("expected global loki url, got %s", cfg.Infra.Loki.URL)
-	}
 
-	if !cfg.Services.Promtail.Enabled {
-		t.Error("expected promtail enabled from global")
-	}
 	if !cfg.Services.NodeExporter.Enabled {
 		t.Error("expected node_exporter enabled from global")
 	}
@@ -484,40 +473,4 @@ func TestValidate(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestGeneratePromtailConfig(t *testing.T) {
-	tmpDir := t.TempDir()
-	outputPath := filepath.Join(tmpDir, "promtail.yml")
-
-	cfg := &Config{
-		Node: NodeConfig{Name: "p100"},
-		Services: ServicesConfig{
-			Promtail: ServiceConfig{Enabled: true},
-		},
-		Infra: InfraConfig{
-			Loki: EndpointConfig{URL: "http://10.0.0.1:3100"},
-		},
-	}
-
-	if err := cfg.GeneratePromtailConfig(outputPath); err != nil {
-		t.Fatal(err)
-	}
-
-	data, err := os.ReadFile(outputPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	content := string(data)
-	if !contains(content, "http://10.0.0.1:3100/loki/api/v1/push") {
-		t.Error("expected loki URL in promtail config")
-	}
-	if !contains(content, "node: p100") {
-		t.Error("expected node name in promtail config")
-	}
-}
-
-func contains(s, substr string) bool {
-	return len(s) >= len(substr) && (s == substr || len(s) > len(substr) && (s[:len(substr)] == substr || contains(s[1:], substr)))
 }

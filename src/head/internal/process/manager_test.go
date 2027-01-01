@@ -198,10 +198,9 @@ func TestConcurrentStartStopStateAccess(t *testing.T) {
 			Env:        map[string]string{},
 		},
 		Services: config.ServicesConfig{
-			Promtail: config.ServiceConfig{
+			NodeExporter: config.ServiceConfig{
 				Enabled: true,
 				Binary:  mockBinary,
-				Config:  "/dev/null",
 			},
 		},
 	}
@@ -232,7 +231,7 @@ func TestConcurrentStartStopStateAccess(t *testing.T) {
 		}
 	}()
 
-	// Goroutine B: rapid start/stop on the promtail service.
+	// Goroutine B: rapid start/stop on the node_exporter service.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -241,9 +240,9 @@ func TestConcurrentStartStopStateAccess(t *testing.T) {
 			case <-stop:
 				return
 			default:
-				_ = mgr.StartService("promtail")
+				_ = mgr.StartService("node_exporter")
 				startCount.Add(1)
-				_ = mgr.StopService("promtail")
+				_ = mgr.StopService("node_exporter")
 				stopCount.Add(1)
 			}
 		}
@@ -260,7 +259,7 @@ func TestConcurrentStartStopStateAccess(t *testing.T) {
 			default:
 				_ = mgr.GetAllProcessInfo()
 				_, _ = mgr.GetProcessInfo("llama")
-				_, _ = mgr.GetProcessInfo("promtail")
+				_, _ = mgr.GetProcessInfo("node_exporter")
 				infoCount.Add(1)
 			}
 		}
@@ -276,7 +275,7 @@ func TestConcurrentStartStopStateAccess(t *testing.T) {
 				return
 			default:
 				_ = mgr.RestartLlama()
-				_ = mgr.RestartService("promtail")
+				_ = mgr.RestartService("node_exporter")
 			}
 		}
 	}()

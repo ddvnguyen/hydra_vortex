@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
-	"path/filepath"
 	"sort"
 	"time"
 
@@ -36,7 +35,6 @@ type LlamaConfig struct {
 }
 
 type ServicesConfig struct {
-	Promtail       ServiceConfig `yaml:"promtail"`
 	NodeExporter   ServiceConfig `yaml:"node_exporter"`
 	NvidiaExporter ServiceConfig `yaml:"nvidia_exporter"`
 }
@@ -44,14 +42,12 @@ type ServicesConfig struct {
 type ServiceConfig struct {
 	Enabled bool     `yaml:"enabled"`
 	Binary  string   `yaml:"binary"`
-	Config  string   `yaml:"config"`
 	Port    int      `yaml:"port"`
 	Args    []string `yaml:"args"`
 }
 
 type InfraConfig struct {
 	Prometheus EndpointConfig `yaml:"prometheus"`
-	Loki       EndpointConfig `yaml:"loki"`
 	Grafana    EndpointConfig `yaml:"grafana"`
 	OTel       EndpointConfig `yaml:"otel"`
 }
@@ -170,24 +166,11 @@ func mergeConfigs(global, node *Config) *Config {
 	if merged.Infra.Prometheus.Port == 0 {
 		merged.Infra.Prometheus.Port = global.Infra.Prometheus.Port
 	}
-	if merged.Infra.Loki.URL == "" {
-		merged.Infra.Loki.URL = global.Infra.Loki.URL
-	}
 	if merged.Infra.Grafana.URL == "" {
 		merged.Infra.Grafana.URL = global.Infra.Grafana.URL
 	}
 	if merged.Infra.OTel.URL == "" {
 		merged.Infra.OTel.URL = global.Infra.OTel.URL
-	}
-
-	if !merged.Services.Promtail.Enabled {
-		merged.Services.Promtail.Enabled = global.Services.Promtail.Enabled
-	}
-	if merged.Services.Promtail.Binary == "" {
-		merged.Services.Promtail.Binary = global.Services.Promtail.Binary
-	}
-	if merged.Services.Promtail.Config == "" {
-		merged.Services.Promtail.Config = global.Services.Promtail.Config
 	}
 
 	if !merged.Services.NodeExporter.Enabled {
@@ -247,9 +230,6 @@ func mergeConfigs(global, node *Config) *Config {
 	// blank fields inherit the global default.
 	if merged.Infra.Prometheus.URL == "" {
 		merged.Infra.Prometheus.URL = global.Infra.Prometheus.URL
-	}
-	if merged.Infra.Loki.URL == "" {
-		merged.Infra.Loki.URL = global.Infra.Loki.URL
 	}
 	if merged.Infra.Grafana.URL == "" {
 		merged.Infra.Grafana.URL = global.Infra.Grafana.URL
@@ -360,8 +340,6 @@ func (c *Config) buildParamsArgsFiltered(keep map[string]bool) []string {
 func (c *Config) BuildServiceArgs(name string, svc ServiceConfig) []string {
 	var args []string
 	switch name {
-	case "promtail":
-		args = append(args, "-config.file", svc.Config)
 	case "node_exporter":
 		if svc.Port > 0 {
 			args = append(args, fmt.Sprintf("--web.listen-address=:%d", svc.Port))
@@ -377,8 +355,6 @@ func (c *Config) BuildServiceArgs(name string, svc ServiceConfig) []string {
 
 func (c *Config) ServiceBinary(name string) string {
 	switch name {
-	case "promtail":
-		return c.Services.Promtail.Binary
 	case "node_exporter":
 		return c.Services.NodeExporter.Binary
 	case "nvidia_exporter":
@@ -390,8 +366,6 @@ func (c *Config) ServiceBinary(name string) string {
 
 func (c *Config) ServiceConfig(name string) ServiceConfig {
 	switch name {
-	case "promtail":
-		return c.Services.Promtail
 	case "node_exporter":
 		return c.Services.NodeExporter
 	case "nvidia_exporter":
@@ -402,7 +376,7 @@ func (c *Config) ServiceConfig(name string) ServiceConfig {
 }
 
 func (c *Config) AllServiceNames() []string {
-	return []string{"promtail", "node_exporter", "nvidia_exporter"}
+	return []string{"node_exporter", "nvidia_exporter"}
 }
 
 func (c *Config) LogLlamaConfig(logger *slog.Logger) {
@@ -488,48 +462,6 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("llama.params: combined-split-mode=layer requires combined-tensor-split")
 			}
 		}
-	}
-
-	return nil
-}
-
-func (c *Config) GeneratePromtailConfig(outputPath string) error {
-	if !c.Services.Promtail.Enabled {
-		return nil
-	}
-
-	lokiURL := c.Infra.Loki.URL
-	if lokiURL == "" {
-		return fmt.Errorf("infra.loki.url is required for promtail")
-	}
-
-	config := fmt.Sprintf(`server:
-  http_listen_port: 9080
-  grpc_listen_port: 0
-
-positions:
-  filename: /tmp/positions.yaml
-
-clients:
-  - url: %s/loki/api/v1/push
-
-scrape_configs:
-  - job_name: llama-server
-    static_configs:
-      - targets:
-          - localhost
-        labels:
-          job: llama-server
-          node: %s
-          __path__: /var/log/hydra/llama-*.log
-`, lokiURL, c.Node.Name)
-
-	if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {
-		return fmt.Errorf("create promtail config dir: %w", err)
-	}
-
-	if err := os.WriteFile(outputPath, []byte(config), 0644); err != nil {
-		return fmt.Errorf("write promtail config: %w", err)
 	}
 
 	return nil
