@@ -3,6 +3,7 @@ package api
 import (
 	"crypto/subtle"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -11,13 +12,14 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
+
 	"github.com/ddvnguyen/hydra_vortex/hydra-head/internal/config"
 	"github.com/ddvnguyen/hydra_vortex/hydra-head/internal/process"
 	"github.com/ddvnguyen/hydra_vortex/hydra-head/internal/registry"
 )
 
 type checksumCache struct {
-	mu       sync.Mutex
 	path     string
 	mtime    time.Time
 	size     int64
@@ -31,10 +33,20 @@ type Server struct {
 	logger        *slog.Logger
 	mux           *http.ServeMux
 	authToken     string // shared secret for API authentication
+	checksumMu    sync.RWMutex
 	checksumCache map[string]*checksumCache // keyed by binary name
+	checksumSF    singleflight.Group
+	computeHash   func(string) (string, error)
 }
 
 func NewServer(cfg *config.Config, manager *process.Manager, regMgr *registry.Manager, logger *slog.Logger, authToken string) *Server {
+	return newServer(cfg, manager, regMgr, logger, authToken, registry.ComputeChecksum, true)
+}
+
+func newServer(cfg *config.Config, manager *process.Manager, regMgr *registry.Manager, logger *slog.Logger, authToken string, computeHash func(string) (string, error), prewarm bool) *Server {
+	if computeHash == nil {
+		computeHash = registry.ComputeChecksum
+	}
 	s := &Server{
 		cfg:           cfg,
 		manager:       manager,
@@ -43,6 +55,7 @@ func NewServer(cfg *config.Config, manager *process.Manager, regMgr *registry.Ma
 		mux:           http.NewServeMux(),
 		authToken:     authToken,
 		checksumCache: make(map[string]*checksumCache),
+		computeHash:   computeHash,
 	}
 
 	// Read-only endpoints (no auth required)
@@ -54,7 +67,92 @@ func NewServer(cfg *config.Config, manager *process.Manager, regMgr *registry.Ma
 	s.mux.HandleFunc("/restart", s.requireAuth(s.handleRestart))
 	s.mux.HandleFunc("/update", s.requireAuth(s.handleUpdate))
 
+	if prewarm {
+		s.prewarmChecksums()
+	}
+
 	return s
+}
+
+func (s *Server) prewarmChecksums() {
+	if s.cfg == nil || len(s.cfg.Binaries) == 0 {
+		return
+	}
+	type target struct {
+		name string
+		dest string
+	}
+	targets := make([]target, 0, len(s.cfg.Binaries))
+	for name, spec := range s.cfg.Binaries {
+		if spec.Dest != "" {
+			targets = append(targets, target{name: name, dest: spec.Dest})
+		}
+	}
+	if len(targets) == 0 {
+		return
+	}
+	go func() {
+		for _, t := range targets {
+			s.getOnDiskChecksum(t.name, t.dest)
+		}
+	}()
+}
+
+// getOnDiskChecksum returns the cached SHA-256 checksum for a binary on disk,
+// computing and caching it on miss while deduplicating concurrent computations
+// via singleflight. Returns "" without caching if the file is missing or hashing fails.
+func (s *Server) getOnDiskChecksum(name, path string) string {
+	if path == "" {
+		return ""
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		return ""
+	}
+	mtime := fi.ModTime()
+	size := fi.Size()
+
+	s.checksumMu.RLock()
+	if cc, ok := s.checksumCache[name]; ok && cc.path == path && cc.mtime.Equal(mtime) && cc.size == size {
+		checksum := cc.checksum
+		s.checksumMu.RUnlock()
+		return checksum
+	}
+	s.checksumMu.RUnlock()
+
+	sfKey := fmt.Sprintf("%s\x00%s\x00%d\x00%d", name, path, mtime.UnixNano(), size)
+	v, err, _ := s.checksumSF.Do(sfKey, func() (any, error) {
+		s.checksumMu.RLock()
+		if cc, ok := s.checksumCache[name]; ok && cc.path == path && cc.mtime.Equal(mtime) && cc.size == size {
+			checksum := cc.checksum
+			s.checksumMu.RUnlock()
+			return checksum, nil
+		}
+		s.checksumMu.RUnlock()
+
+		hashFn := s.computeHash
+		if hashFn == nil {
+			hashFn = registry.ComputeChecksum
+		}
+		checksum, csErr := hashFn(path)
+		if csErr != nil {
+			return "", csErr
+		}
+
+		s.checksumMu.Lock()
+		s.checksumCache[name] = &checksumCache{
+			path:     path,
+			mtime:    mtime,
+			size:     size,
+			checksum: checksum,
+		}
+		s.checksumMu.Unlock()
+		return checksum, nil
+	})
+	if err != nil {
+		return ""
+	}
+	return v.(string)
 }
 
 // requireAuth wraps a handler with token authentication
@@ -120,20 +218,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		}
 		// Compute on-disk checksum if binary exists (cached by path/mtime/size)
 		if spec.Dest != "" {
-			if fi, fiErr := os.Stat(spec.Dest); fiErr == nil {
-				key := spec.Dest
-				cc, exists := s.checksumCache[name]
-				if !exists || cc.path != key || !cc.mtime.Equal(fi.ModTime()) || cc.size != fi.Size() {
-					if checksum, csErr := registry.ComputeChecksum(spec.Dest); csErr == nil {
-						s.checksumCache[name] = &checksumCache{
-							path: key, mtime: fi.ModTime(), size: fi.Size(), checksum: checksum,
-						}
-					}
-				}
-				if cc, ok := s.checksumCache[name]; ok {
-					info.OnDiskChecksum = cc.checksum
-				}
-			}
+			info.OnDiskChecksum = s.getOnDiskChecksum(name, spec.Dest)
 		}
 		// Resolved digest: this process's pull if there was one, else the
 		// sidecar recorded beside the binary. The fallback matters because a
@@ -344,6 +429,9 @@ func (s *Server) handleUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "failed to update binary: "+err.Error(), http.StatusInternalServerError)
 		return
 	}
+
+	// Refresh the on-disk checksum cache for the updated binary.
+	s.getOnDiskChecksum(req.Name, dest)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
