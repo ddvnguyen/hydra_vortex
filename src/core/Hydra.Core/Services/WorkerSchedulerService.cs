@@ -685,17 +685,6 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 
 	// ── Pipeline runner ──
 
-	private static bool IsPrefillState(WorkItemState s) => s switch
-	{
-		WorkItemState.ModelLoadPrefill or
-		WorkItemState.PrefixRestore or
-		WorkItemState.Prefill or
-		WorkItemState.SaveKv or
-		WorkItemState.SaveDone or
-		WorkItemState.MarkEvicted => true,
-		_ => false,
-	};
-
 	// internal (Tests.Core seam): tests drive the loop directly to verify
 	// lease release when item.IsCancelled flips between dispatch phases.
 	internal async Task RunItemPipeline(WorkItem item, RequestType initialType, CancellationToken ct)
@@ -5155,12 +5144,6 @@ public sealed class WorkerSchedulerService : IWorkerScheduler
 
 	public Dictionary<string, SlotLease> GetWarmLeasesSnapshot()
 		=> new(_warmLeases);
-
-	private Hydra.Shared.RpcClient? GetAgentByName(string name)
-	{
-		var w = _cfg.Workers.FirstOrDefault(x => x.Name == name);
-		return w != null ? GetAgent(w) : null;
-	}
 
 	internal async Task FinalizeAsync(WorkItem item, WorkItemState end)
 	{

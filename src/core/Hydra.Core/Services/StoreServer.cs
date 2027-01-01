@@ -624,14 +624,6 @@ public sealed class StoreServer : RpcServer
 		}
 	}
 
-	private async Task<int> RunGCAsync(CancellationToken ct)
-	{
-		var removed = await Metadata.GcOrphanChunksAsync(_chunkStore.ChunksDirectory, ct);
-		if (removed > 0)
-			StoreMetrics.ChunksRemoved.Inc(removed);
-		return removed;
-	}
-
 	// ── V2 head lifecycle dispatch (HYDR-13) ────────────────────────────────
 	// HEAD_REGISTER (0x50) / HEAD_HEARTBEAT (0x51) previously fell through to
 	// the default case ("Unknown opcode"), so heads never reached the

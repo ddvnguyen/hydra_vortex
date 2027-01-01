@@ -21,14 +21,3 @@ public sealed record Manifest(
     uint ModelCapabilities = 0,
     string ModelPath  = ""
 );
-
-public sealed record ChunkedPutResult(
-    int NewChunks,
-    int DedupedChunks,
-    int TotalChunks
-);
-
-public sealed record ChunkedGetMeta(
-    int MissingCount,
-    long TotalSize
-);

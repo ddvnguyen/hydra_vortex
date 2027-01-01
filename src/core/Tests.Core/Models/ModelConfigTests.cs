@@ -47,6 +47,46 @@ public class ModelConfigTests
     }
 
     [Fact]
+    public void Deserialize_ModelTemplate_IgnoresStaleNodeConfigKey()
+    {
+        var json = """
+        {
+          "schema_version": 3,
+          "models": {
+            "moe-35b-solo": {
+              "description": "Legacy config with stale node_config",
+              "prefill_alias": "qwen3.6-35B-balanced",
+              "decode_alias": "qwen3.6-35B-balanced",
+              "load_time_s": 40,
+              "quality_tier": 1,
+              "engine_config": { "n_gpu_layers": 99, "n_ctx": 320000 },
+              "node_config": { "rtx5060ti": "--ctx-size 320000" },
+              "workers_file": "workers.json"
+            }
+          }
+        }
+        """;
+
+        var config = JsonSerializer.Deserialize<ModelsConfig>(json, new JsonSerializerOptions
+        {
+            PropertyNameCaseInsensitive = false,
+            ReadCommentHandling = JsonCommentHandling.Skip,
+            AllowTrailingCommas = true,
+        });
+
+        Assert.NotNull(config);
+        Assert.NotNull(config!.Models);
+        Assert.True(config.Models!.TryGetValue("moe-35b-solo", out var template));
+        Assert.NotNull(template);
+        Assert.Equal("qwen3.6-35B-balanced", template!.PrefillAlias);
+        Assert.Equal("qwen3.6-35B-balanced", template.DecodeAlias);
+        Assert.Equal(40, template.LoadTimeS);
+        Assert.Equal(1, template.QualityTier);
+        Assert.NotNull(template.EngineConfig);
+        Assert.Equal("workers.json", template.WorkersFile);
+    }
+
+    [Fact]
     public void Deserialize_RoutingRule()
     {
         var template = JsonSerializer.Deserialize<ModelTemplate>(SampleModelJson,
