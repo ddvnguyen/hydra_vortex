@@ -388,6 +388,45 @@ def test_6_slots_n_and_responsive_control_opcodes(shim_bin: str, tmpdir: str):
         stop_shim(proc)
 
 
+def test_7_connection_churn_and_stalled_client_sigterm(shim_bin: str, tmpdir: str):
+    print("[Test 7] Connection churn memory & SIGTERM with stalled clients...")
+    uds = os.path.join(tmpdir, "t7.sock")
+    proc = start_shim(shim_bin, uds)
+
+    def vm_kb():
+        with open(f"/proc/{proc.pid}/status") as f:
+            return next(int(line.split()[1]) for line in f if line.startswith("VmSize:"))
+
+    for _ in range(200):
+        engine_info(uds)
+    before = vm_kb()
+    for _ in range(1000):
+        engine_info(uds)
+    growth = vm_kb() - before
+    # An unjoined thread keeps its stack (~8 MiB); 1000 of them is ~8 GiB.
+    assert growth < 1024 * 1024, f"VmSize grew {growth} kB over 1000 connections"
+
+    # Control client that never reads, so the shim blocks in write().
+    stalled = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    stalled.connect(uds)
+    stalled.setblocking(False)
+    frame = struct.pack("<HBBHQH", MAGIC, OP_ENGINE_INFO, 0, 0, 0, 0)
+    try:
+        for _ in range(200000):
+            stalled.send(frame)
+    except BlockingIOError:
+        pass
+    # Client stuck mid-header.
+    partial = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    partial.connect(uds)
+    partial.sendall(frame[:5])
+    time.sleep(0.3)
+    stop_shim(proc)
+    stalled.close()
+    partial.close()
+    print(f"  PASS: VmSize growth {growth} kB; clean SIGTERM with stalled clients")
+
+
 def main():
     if len(sys.argv) < 2:
         print(f"Usage: {sys.argv[0]} <path-to-llama_shim-binary>")
@@ -400,7 +439,8 @@ def main():
         test_4_admission_queue_five_requests(shim_bin, tmpdir)
         test_5_hybrid_checkpoints_under_concurrent_load(shim_bin, tmpdir)
         test_6_slots_n_and_responsive_control_opcodes(shim_bin, tmpdir)
-    print("\nALL 6 CONTINUOUS-BATCHING TESTS PASSED!")
+        test_7_connection_churn_and_stalled_client_sigterm(shim_bin, tmpdir)
+    print("\nALL 7 CONTINUOUS-BATCHING TESTS PASSED!")
     return 0
 
 

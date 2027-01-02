@@ -43,6 +43,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <vector>
@@ -140,11 +141,10 @@ static std::mutex g_abort_mutex;           // guards g_aborted
 static std::unordered_set<uint64_t> g_aborted;
 static std::atomic<bool> g_running{true};
 static std::atomic<int>  g_client_threads{0};
-static volatile sig_atomic_t g_sigterm = 0;
+static_assert(std::atomic<bool>::is_always_lock_free, "signal handler stores g_running");
 static std::mutex g_client_threads_mutex;
 static std::condition_variable g_client_threads_cv;
 static std::unordered_set<int> g_client_fds;
-static std::vector<std::thread> g_client_thread_objects;
 
 static std::atomic<llama_model *>       g_model{nullptr};
 static llama_context                    * g_ctx = nullptr;
@@ -159,7 +159,7 @@ static bool read_exact(int fd, void * buf, size_t n) {
     auto * p = (uint8_t *)buf;
     size_t got = 0;
     while (got < n) {
-        if (g_sigterm || !g_running.load(std::memory_order_acquire)) return false;
+        if (!g_running.load(std::memory_order_acquire)) return false;
         struct pollfd pfd{fd, POLLIN, 0};
         int pr = poll(&pfd, 1, 200);
         if (pr == 0) continue;
@@ -187,7 +187,7 @@ static bool write_all(int fd, const void * buf, size_t n) {
     return true;
 }
 
-__attribute__((no_sanitize("thread"))) static void handle_sigint(int) { g_sigterm = 1; }
+static void handle_sigint(int) { g_running.store(false, std::memory_order_release); }
 
 // ---------------------------------------------------------------------------
 // Bounded per-request egress queue & scheduler inbox
@@ -277,7 +277,6 @@ struct RequestJob {
 
 static std::mutex g_inbox_mutex;
 static std::condition_variable g_inbox_cv;
-static bool g_shutdown = false;   // mutex-guarded by g_inbox_mutex
 static std::deque<std::shared_ptr<RequestJob>> g_inbox_jobs;
 static std::deque<int> g_evict_queue;
 
@@ -516,9 +515,9 @@ static void scheduler_loop() {
         {
             std::unique_lock<std::mutex> lk(g_inbox_mutex);
             if (active_reqs.empty() && pending_jobs.empty() && g_inbox_jobs.empty() && g_evict_queue.empty() &&
-                g_running.load(std::memory_order_acquire) && !g_shutdown && !g_sigterm) {
+                g_running.load(std::memory_order_acquire)) {
                 g_inbox_cv.wait(lk, [&] {
-                    return !g_running.load(std::memory_order_acquire) || g_shutdown || g_sigterm ||
+                    return !g_running.load(std::memory_order_acquire) ||
                            !g_inbox_jobs.empty() || !g_evict_queue.empty();
                 });
             }
@@ -529,7 +528,14 @@ static void scheduler_loop() {
             evicts.swap(g_evict_queue);
         }
 
-        if (!g_running.load(std::memory_order_acquire) || g_shutdown || g_sigterm) {
+        if (!g_running.load(std::memory_order_acquire)) {
+            // A job may have been queued after the swap above. Drain under the
+            // lock: later enqueues see !g_running and are rejected.
+            {
+                std::lock_guard<std::mutex> lk(g_inbox_mutex);
+                for (auto & job : g_inbox_jobs) pending_jobs.push_back(std::move(job));
+                g_inbox_jobs.clear();
+            }
             for (auto & req : active_reqs) {
                 finish_active(req, false);
             }
@@ -830,12 +836,11 @@ static void handle_client(int client_fd) {
     struct ClientGuard {
         int fd;
         ~ClientGuard() {
+            std::lock_guard<std::mutex> lk(g_client_threads_mutex);
+            g_client_fds.erase(fd);
             close(fd);
-            {
-                std::lock_guard<std::mutex> lk(g_client_threads_mutex);
-                g_client_fds.erase(fd);
-                g_client_threads.fetch_sub(1, std::memory_order_acq_rel);
-            }
+            g_client_threads.fetch_sub(1, std::memory_order_acq_rel);
+            // Notify under the lock: main cannot destroy the cv before this returns.
             g_client_threads_cv.notify_all();
         }
     } guard{client_fd};
@@ -949,7 +954,7 @@ static void handle_client(int client_fd) {
 
             {
                 std::lock_guard<std::mutex> lk(g_inbox_mutex);
-                if (g_sigterm || !g_running.load(std::memory_order_acquire)) break;
+                if (!g_running.load(std::memory_order_acquire)) break;
                 g_inbox_jobs.push_back(job);
                 g_inbox_cv.notify_one();
             }
@@ -1139,20 +1144,25 @@ int main(int argc, char ** argv) {
     // Poll with a timeout: signal() restarts a blocked accept(), and SIGTERM may
     // land on a client thread, so a bare accept() would keep the VRAM until the
     // next connection arrives.
-    while (!g_sigterm && g_running.load(std::memory_order_acquire)) {
+    while (g_running.load(std::memory_order_acquire)) {
         struct pollfd pfd{listen_fd, POLLIN, 0};
         if (poll(&pfd, 1, 200) <= 0) continue;
         int client_fd = accept(listen_fd, nullptr, nullptr);
         if (client_fd < 0) {
-            if (!g_sigterm && g_running.load(std::memory_order_acquire)) perror("accept");
+            if (g_running.load(std::memory_order_acquire)) perror("accept");
             continue;
         }
-        {
-            std::lock_guard<std::mutex> lk(g_client_threads_mutex);
-            g_client_fds.insert(client_fd);
-            g_client_thread_objects.push_back(std::thread(handle_client, client_fd));
-        }
+        std::lock_guard<std::mutex> lk(g_client_threads_mutex);
+        g_client_fds.insert(client_fd);
         g_client_threads.fetch_add(1, std::memory_order_acq_rel);
+        try {
+            std::thread(handle_client, client_fd).detach();
+        } catch (const std::system_error & ex) {
+            fprintf(stderr, "[shim] cannot start client thread: %s\n", ex.what());
+            g_client_fds.erase(client_fd);
+            close(client_fd);
+            g_client_threads.fetch_sub(1, std::memory_order_acq_rel);
+        }
     }
 
     g_running.store(false, std::memory_order_release);
@@ -1160,30 +1170,18 @@ int main(int argc, char ** argv) {
     unlink(uds_path);
 
     // Wake and join the scheduler thread before freeing g_ctx / g_model.
-    // Hold g_inbox_mutex while setting the mutex-guarded shutdown flag so the
-    // scheduler's wait predicate observes it under the lock (no lost wakeup).
+    // Notify under g_inbox_mutex so the scheduler cannot miss the wakeup.
     {
         std::lock_guard<std::mutex> lk(g_inbox_mutex);
-        g_shutdown = true;
         g_inbox_cv.notify_all();
     }
     scheduler_thread.join();
 
-    // Shut down all live client fds so handle_client threads unblock, then join
-    // every spawned thread before freeing g_ctx/g_model (no detached threads).
-    std::vector<std::thread> to_join;
-    {
-        std::lock_guard<std::mutex> lk(g_client_threads_mutex);
-        for (int fd : g_client_fds) {
-            shutdown(fd, SHUT_RDWR);
-        }
-        to_join.swap(g_client_thread_objects);
-    }
-    for (auto & t : to_join) {
-        if (t.joinable()) t.join();
-    }
+    // Shut down live client fds so handle_client threads unblock, then wait for
+    // all of them before freeing g_ctx/g_model.
     {
         std::unique_lock<std::mutex> lk(g_client_threads_mutex);
+        for (int fd : g_client_fds) shutdown(fd, SHUT_RDWR);
         g_client_threads_cv.wait(lk, [] {
             return g_client_threads.load(std::memory_order_acquire) == 0;
         });
