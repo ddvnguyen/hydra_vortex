@@ -37,6 +37,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -47,6 +48,7 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -95,6 +97,7 @@ static const uint32_t SHM_SLOT_COUNT = 64;
 static const size_t   SHM_SIZE = sizeof(ShmRing) + SHM_SLOT_COUNT * sizeof(ShmSlot);
 
 static ShmRing * g_shm = nullptr;
+static std::string g_shm_name;
 
 static bool shm_init(const char * path) {
     int fd = shm_open(path, O_CREAT | O_RDWR, 0600);
@@ -104,12 +107,39 @@ static bool shm_init(const char * path) {
     close(fd);
     if (p == MAP_FAILED) { perror("mmap"); return false; }
     g_shm = (ShmRing *)p;
-    if (g_shm->slot_count == 0) {
+    g_shm_name = path;
+    if (g_shm->slot_count != SHM_SLOT_COUNT) {
         g_shm->write_seq = 0;
         g_shm->slot_count = SHM_SLOT_COUNT;
-        for (uint32_t i = 0; i < SHM_SLOT_COUNT; ++i) g_shm->slots[i].seq = 0;
+        for (uint32_t i = 0; i < SHM_SLOT_COUNT; ++i) {
+            g_shm->slots[i].seq = 0;
+            g_shm->slots[i].text_len = 0;
+        }
+        std::atomic_thread_fence(std::memory_order_release);
+    } else {
+        // Clear any odd seqlocks left behind if a previous shim was SIGKILLed mid-write.
+        bool cleared = false;
+        for (uint32_t i = 0; i < SHM_SLOT_COUNT; ++i) {
+            if ((g_shm->slots[i].seq & 1ULL) != 0) {
+                g_shm->slots[i].seq = 0;
+                g_shm->slots[i].text_len = 0;
+                cleared = true;
+            }
+        }
+        if (cleared) std::atomic_thread_fence(std::memory_order_release);
     }
     return true;
+}
+
+static void shm_cleanup() {
+    if (g_shm) {
+        munmap(g_shm, SHM_SIZE);
+        g_shm = nullptr;
+    }
+    if (!g_shm_name.empty()) {
+        shm_unlink(g_shm_name.c_str());
+        g_shm_name.clear();
+    }
 }
 
 static void shm_publish(const uint8_t * token_event_28, uint32_t text_len, const char * text) {
@@ -128,6 +158,61 @@ static void shm_publish(const uint8_t * token_event_28, uint32_t text_len, const
 }
 
 // ---------------------------------------------------------------------------
+// Globals — protected by g_engine_mutex. The shim accepts multiple UDS
+// connections but serializes all decode work through a single lock because
+// llama_context is not thread-safe.
+// ---------------------------------------------------------------------------
+static std::mutex g_abort_mutex;           // guards g_aborted; taken while decoding
+static std::unordered_set<uint64_t> g_aborted;
+static std::atomic<bool> g_running{true};
+static std::atomic<bool> g_model_loaded{false};
+static std::atomic<uint32_t> g_in_flight{0};
+static std::atomic<int64_t> g_last_progress_ns{0};
+static uint64_t g_instance_id = 0;
+static std::mutex g_engine_mutex;          // guards g_ctx / g_sampler / KV state
+
+static llama_model  * g_model   = nullptr;
+static llama_context * g_ctx    = nullptr;
+static const llama_vocab * g_vocab = nullptr;
+static llama_sampler * g_sampler = nullptr;
+
+static constexpr int kSocketTimeoutSec = 10;
+static constexpr size_t kMaxWorkers = 32;
+
+static int64_t monotonic_now_ns() {
+    struct timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000000000LL + (int64_t)ts.tv_nsec;
+}
+
+static void touch_progress() {
+    g_last_progress_ns.store(monotonic_now_ns(), std::memory_order_release);
+}
+
+static void configure_client_socket(int fd) {
+    struct timeval tv{};
+    tv.tv_sec = kSocketTimeoutSec;
+    tv.tv_usec = 0;
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+}
+
+static bool client_disconnected(int fd) {
+    struct pollfd pfd{fd, POLLIN | POLLHUP | POLLERR, 0};
+    int r = poll(&pfd, 1, 0);
+    if (r < 0) return errno != EINTR;
+    if (r == 0) return false;
+    if (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) return true;
+    if (pfd.revents & POLLIN) {
+        char b = 0;
+        ssize_t n = recv(fd, &b, 1, MSG_PEEK | MSG_DONTWAIT);
+        if (n == 0) return true;
+        if (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR) return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 // UDS I/O helpers
 // ---------------------------------------------------------------------------
 static bool read_exact(int fd, void * buf, size_t n) {
@@ -135,7 +220,11 @@ static bool read_exact(int fd, void * buf, size_t n) {
     size_t got = 0;
     while (got < n) {
         ssize_t r = read(fd, p + got, n - got);
-        if (r <= 0) return false;
+        if (r < 0) {
+            if (errno == EINTR && g_running.load(std::memory_order_acquire)) continue;
+            return false;
+        }
+        if (r == 0) return false;
         got += (size_t)r;
     }
     return true;
@@ -146,28 +235,17 @@ static bool write_all(int fd, const void * buf, size_t n) {
     size_t put = 0;
     while (put < n) {
         ssize_t w = write(fd, p + put, n - put);
-        if (w <= 0) return false;
+        if (w < 0) {
+            if (errno == EINTR && g_running.load(std::memory_order_acquire)) continue;
+            return false;
+        }
+        if (w == 0) return false;
         put += (size_t)w;
     }
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// Globals — protected by g_engine_mutex. The shim accepts multiple UDS
-// connections but serializes all decode work through a single lock because
-// llama_context is not thread-safe.
-// ---------------------------------------------------------------------------
-static std::mutex g_abort_mutex;           // guards g_aborted; taken while decoding
-static std::unordered_set<uint64_t> g_aborted;
-static std::atomic<bool> g_running{true};
-static std::mutex g_engine_mutex;          // guards g_ctx / g_sampler / KV state
-
-static llama_model  * g_model   = nullptr;
-static llama_context * g_ctx    = nullptr;
-static const llama_vocab * g_vocab = nullptr;
-static llama_sampler * g_sampler = nullptr;
-
-static void handle_sigint(int) { g_running = false; }
+static void handle_sigint(int) { g_running.store(false, std::memory_order_release); }
 
 // ---------------------------------------------------------------------------
 // Sequence slots + prefix reuse. All state below is guarded by g_engine_mutex.
@@ -321,7 +399,15 @@ static bool run_request(int client_fd, uint64_t request_id, const SlotPlan & pla
     // --- prefill the uncached suffix, stopping at snapshot positions ------
     const int64_t t0 = llama_time_us();
     while (slot.tokens.size() < n_prompt) {
-        if (take_abort(request_id)) { write_all(client_fd, eos_frame, 4); return true; }
+        if (!g_running.load(std::memory_order_acquire) || client_disconnected(client_fd)) {
+            fprintf(stderr, "[shim] request %llu client disconnected during prefill\n", (unsigned long long)request_id);
+            return false;
+        }
+        if (take_abort(request_id)) {
+            fprintf(stderr, "[shim] request %llu aborted during prefill\n", (unsigned long long)request_id);
+            write_all(client_fd, eos_frame, 4);
+            return true;
+        }
         const size_t at = slot.tokens.size();
         size_t end = std::min(n_prompt, at + kBatch);
         if (at < last_block) end = std::min(end, last_block);
@@ -330,6 +416,7 @@ static bool run_request(int client_fd, uint64_t request_id, const SlotPlan & pla
             slot_clear(plan.slot);
             return false;
         }
+        touch_progress();
         if (end == n_prompt || end == last_block || end % kCheckpointEvery == 0) slot_checkpoint(plan.slot);
     }
     const int64_t t1 = llama_time_us();
@@ -347,7 +434,12 @@ static bool run_request(int client_fd, uint64_t request_id, const SlotPlan & pla
     uint32_t produced = 0;
     bool ok = true;
     std::vector<uint8_t> frame;
-    while (produced < max_tokens && slot.tokens.size() < llama_n_ctx_seq(g_ctx) && g_running) {
+    while (produced < max_tokens && slot.tokens.size() < llama_n_ctx_seq(g_ctx) && g_running.load(std::memory_order_acquire)) {
+        if (client_disconnected(client_fd)) {
+            fprintf(stderr, "[shim] request %llu client disconnected during decode\n", (unsigned long long)request_id);
+            ok = false;
+            break;
+        }
         if (take_abort(request_id)) {
             fprintf(stderr, "[shim] request %llu aborted\n", (unsigned long long)request_id);
             break;
@@ -375,6 +467,7 @@ static bool run_request(int client_fd, uint64_t request_id, const SlotPlan & pla
         shm_publish(ev, uint32_t(piece_len), std::string(piece_buf, size_t(piece_len)).c_str());
 
         if (!slot_decode(plan.slot, &next, 1, true)) { slot_clear(plan.slot); ok = false; break; }
+        touch_progress();
         ++produced;
     }
     const int64_t t2 = llama_time_us();
@@ -398,11 +491,23 @@ static bool write_response(int fd, uint8_t status, const std::string & meta) {
     return write_all(fd, buf.data(), buf.size());
 }
 
+struct InFlightGuard {
+    InFlightGuard() {
+        touch_progress();
+        g_in_flight.fetch_add(1, std::memory_order_acq_rel);
+    }
+    ~InFlightGuard() {
+        g_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    }
+};
+
 // ---------------------------------------------------------------------------
 // Connection handler
 // ---------------------------------------------------------------------------
 static void handle_client(int client_fd) {
+    configure_client_socket(client_fd);
     for (;;) {
+        if (!g_running.load(std::memory_order_acquire)) break;
         uint8_t hdr[16];
         if (!read_exact(client_fd, hdr, sizeof(hdr))) break;
 
@@ -420,18 +525,25 @@ static void handle_client(int client_fd) {
         if (payload_len && !read_exact(client_fd, payload.data(), payload_len)) break;
         if (trace_len && !read_exact(client_fd, trace.data(), trace_len)) break;
 
-        if (op == 0x41) { // ENGINE_INFO
-            char meta_buf[256];
-            snprintf(meta_buf, sizeof(meta_buf), R"({"engine":"llama-shim","abi":1,"model_loaded":%s,"slots":%zu})",
-                     (g_model ? "true" : "false"), g_slots.size());
+        if (op == 0x41) { // ENGINE_INFO (lock-free)
+            const bool loaded = g_model_loaded.load(std::memory_order_acquire);
+            const uint32_t in_flight = g_in_flight.load(std::memory_order_acquire);
+            const int64_t last_progress = g_last_progress_ns.load(std::memory_order_acquire);
+            const int64_t now_ns = monotonic_now_ns();
+            char meta_buf[512];
+            snprintf(meta_buf, sizeof(meta_buf),
+                     R"({"engine":"llama-shim","abi":1,"model_loaded":%s,"slots":%zu,"in_flight":%u,"last_progress_ns":%lld,"now_ns":%lld,"instance_id":%llu})",
+                     (loaded ? "true" : "false"), g_slots.size(), in_flight,
+                     (long long)last_progress, (long long)now_ns,
+                     (unsigned long long)g_instance_id);
             std::string meta = meta_buf;
             uint8_t rh[12];
             rh[0] = 0; // Ok
             uint32_t meta_len = (uint32_t)meta.size();
             rh[1] = uint8_t(meta_len); rh[2] = uint8_t(meta_len >> 8); rh[3] = uint8_t(meta_len >> 16);
             put_u64(rh + 4, 0);
-            write_all(client_fd, rh, sizeof(rh));
-            write_all(client_fd, meta.data(), meta.size());
+            if (!write_all(client_fd, rh, sizeof(rh))) break;
+            if (!write_all(client_fd, meta.data(), meta.size())) break;
             continue;
         }
 
@@ -505,6 +617,14 @@ static void handle_client(int client_fd) {
 
             // One GPU = one compute task: requests are serialized, KV is not.
             std::lock_guard<std::mutex> lock(g_engine_mutex);
+            if (!g_running.load(std::memory_order_acquire) ||
+                take_abort(request_id) ||
+                client_disconnected(client_fd)) {
+                fprintf(stderr, "[shim] request %llu cancelled before slot_acquire\n",
+                        (unsigned long long)request_id);
+                break;
+            }
+            InFlightGuard in_flight_guard;
             const SlotPlan plan = slot_acquire(prompt_tokens);
             char meta[128];
             snprintf(meta, sizeof(meta), R"({"slot_id":%d,"prompt_tokens":%zu,"cached_tokens":%zu,"evicted_slot":%d})",
@@ -590,6 +710,9 @@ int main(int argc, char ** argv) {
     signal(SIGTERM, handle_sigint);
     signal(SIGPIPE, SIG_IGN);
 
+    g_instance_id = ((uint64_t)getpid() << 32) ^ (uint64_t)monotonic_now_ns();
+    if (g_instance_id == 0) g_instance_id = 1;
+
     if (shm_name && !shm_init(shm_name)) {
         fprintf(stderr, "[shim] shm init failed; continuing without ring\n");
     }
@@ -602,6 +725,7 @@ int main(int argc, char ** argv) {
     g_model = llama_model_load_from_file(model_path, mp);
     if (!g_model) {
         fprintf(stderr, "[shim] failed to load model: %s\n", model_path);
+        shm_cleanup();
         return 1;
     }
     g_vocab = llama_model_get_vocab(g_model);
@@ -617,6 +741,7 @@ int main(int argc, char ** argv) {
     if (!g_ctx) {
         fprintf(stderr, "[shim] failed to create context\n");
         llama_model_free(g_model);
+        shm_cleanup();
         return 1;
     }
 
@@ -624,49 +749,97 @@ int main(int argc, char ** argv) {
     g_slots.resize(size_t(n_slots));
     g_needs_ckpt = llama_model_is_hybrid(g_model) || llama_model_is_recurrent(g_model);
     if (const char * ts_path = getenv("HYDRA_SHIM_TOKEN_TS")) g_token_ts = fopen(ts_path, "w");
-    fprintf(stderr, "[shim] slots=%d ctx_per_slot=%u checkpoints=%s\n",
-            n_slots, llama_n_ctx_seq(g_ctx), g_needs_ckpt ? "on" : "off");
+    fprintf(stderr, "[shim] slots=%d ctx_per_slot=%u checkpoints=%s instance_id=%llu\n",
+            n_slots, llama_n_ctx_seq(g_ctx), g_needs_ckpt ? "on" : "off",
+            (unsigned long long)g_instance_id);
 
     fprintf(stderr, "[shim] model loaded: %s (ctx=%u, n_gpu_layers=%d, n_vocab=%d)\n",
             model_path, llama_n_ctx(g_ctx), n_gpu_layers, llama_vocab_n_tokens(g_vocab));
 
     int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (listen_fd < 0) { perror("socket"); return 1; }
+    if (listen_fd < 0) { perror("socket"); shm_cleanup(); return 1; }
 
     struct sockaddr_un addr{};
     addr.sun_family = AF_UNIX;
     strncpy(addr.sun_path, uds_path, sizeof(addr.sun_path) - 1);
     unlink(uds_path);
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
-        perror("bind"); close(listen_fd); return 1;
+        perror("bind"); close(listen_fd); shm_cleanup(); return 1;
     }
     if (listen(listen_fd, 8) < 0) {
-        perror("listen"); close(listen_fd); unlink(uds_path); return 1;
+        perror("listen"); close(listen_fd); unlink(uds_path); shm_cleanup(); return 1;
     }
+    g_model_loaded.store(true, std::memory_order_release);
     fprintf(stderr, "[shim] listening on %s\n", uds_path);
+
+    struct WorkerEntry {
+        int fd;
+        std::atomic<bool> done{false};
+        std::thread thread;
+    };
+    std::vector<std::unique_ptr<WorkerEntry>> workers;
+
+    auto reap_finished_workers = [&workers]() {
+        auto it = workers.begin();
+        while (it != workers.end()) {
+            if ((*it)->done.load(std::memory_order_acquire)) {
+                if ((*it)->thread.joinable()) (*it)->thread.join();
+                it = workers.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    };
 
     // Poll with a timeout: signal() restarts a blocked accept(), and SIGTERM may
     // land on a client thread, so a bare accept() would keep the VRAM until the
     // next connection arrives.
-    while (g_running) {
+    while (g_running.load(std::memory_order_acquire)) {
+        reap_finished_workers();
         struct pollfd pfd{listen_fd, POLLIN, 0};
         if (poll(&pfd, 1, 200) <= 0) continue;
         int client_fd = accept(listen_fd, nullptr, nullptr);
         if (client_fd < 0) {
-            if (g_running) perror("accept");
+            if (g_running.load(std::memory_order_acquire) && errno != EINTR) perror("accept");
             continue;
         }
-        std::thread(handle_client, client_fd).detach();
+        reap_finished_workers();
+        if (workers.size() >= kMaxWorkers) {
+            fprintf(stderr, "[shim] max workers (%zu) reached; rejecting connection\n", kMaxWorkers);
+            close(client_fd);
+            continue;
+        }
+        auto entry = std::make_unique<WorkerEntry>();
+        entry->fd = client_fd;
+        WorkerEntry * raw = entry.get();
+        entry->thread = std::thread([raw, client_fd]() {
+            handle_client(client_fd);
+            raw->done.store(true, std::memory_order_release);
+        });
+        workers.push_back(std::move(entry));
     }
 
+    g_model_loaded.store(false, std::memory_order_release);
     close(listen_fd);
     unlink(uds_path);
-    // Client threads are detached: wait for the running decode to notice
-    // g_running, then keep the lock so a queued request never sees freed state.
-    g_engine_mutex.lock();
-    if (g_sampler) llama_sampler_free(g_sampler);
-    if (g_ctx) llama_free(g_ctx);
-    if (g_model) llama_model_free(g_model);
+
+    // Wake any worker blocked in read_exact/write_all and join all workers
+    // before freeing model/context/SHM so shutdown never triggers UAF.
+    for (auto & w : workers) {
+        if (!w->done.load(std::memory_order_acquire)) {
+            shutdown(w->fd, SHUT_RDWR);
+        }
+    }
+    for (auto & w : workers) {
+        if (w->thread.joinable()) w->thread.join();
+    }
+    workers.clear();
+
+    if (g_token_ts) { fclose(g_token_ts); g_token_ts = nullptr; }
+    if (g_sampler) { llama_sampler_free(g_sampler); g_sampler = nullptr; }
+    if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
+    if (g_model) { llama_model_free(g_model); g_model = nullptr; }
     llama_backend_free();
+    shm_cleanup();
     return 0;
 }

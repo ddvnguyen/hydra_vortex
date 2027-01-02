@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using Hydra.Head;
 
 class Program
@@ -16,6 +17,14 @@ class Program
         string? headId = null;   // --head-id <name>; defaults to the machine name
         long totalVramBytes = 12L * 1024 * 1024 * 1024;
         int? slots = null;
+        string? shimBin = null;
+        string? shimModel = null;
+        int? shimGpuLayers = null;
+        int? shimCtx = null;
+        int? shimSlots = null;
+        string? shimShm = null;
+        int? shimThreads = null;
+
         for (int i = 4; i < args.Length; i++)
         {
             if (args[i] == "--head-id" && i + 1 < args.Length) headId = args[++i];
@@ -29,16 +38,65 @@ class Program
                 slots = sl;
                 i++;
             }
+            else if (args[i] == "--shim-bin" && i + 1 < args.Length) shimBin = args[++i];
+            else if (args[i] == "--shim-model" && i + 1 < args.Length) shimModel = args[++i];
+            else if (args[i] == "--shim-gpu-layers" && i + 1 < args.Length && int.TryParse(args[i + 1], out var ngl))
+            {
+                shimGpuLayers = ngl;
+                i++;
+            }
+            else if (args[i] == "--shim-ctx" && i + 1 < args.Length && int.TryParse(args[i + 1], out var ctx))
+            {
+                shimCtx = ctx;
+                i++;
+            }
+            else if (args[i] == "--shim-slots" && i + 1 < args.Length && int.TryParse(args[i + 1], out var ssl))
+            {
+                shimSlots = ssl;
+                i++;
+            }
+            else if (args[i] == "--shim-shm" && i + 1 < args.Length) shimShm = args[++i];
+            else if (args[i] == "--shim-threads" && i + 1 < args.Length && int.TryParse(args[i + 1], out var thr))
+            {
+                shimThreads = thr;
+                i++;
+            }
         }
+
+        var shimOptions = new LlamaShimOptions
+        {
+            BinaryPath = shimBin,
+            ModelPath = shimModel,
+            UdsPath = engineUdsPath,
+            NGpuLayers = shimGpuLayers,
+            ContextSize = shimCtx,
+            Slots = shimSlots ?? slots,
+            ShmName = shimShm,
+            Threads = shimThreads,
+        };
 
         Console.WriteLine($"Connecting to Hydra.Core at: {coreHost}:{corePort}");
         Console.WriteLine($"Engine adapter UDS: {engineUdsPath}");
         Console.WriteLine($"Head RPC endpoint: {headRpcUdsPath}");
         Console.WriteLine($"Total VRAM advertised: {totalVramBytes / (1024 * 1024 * 1024)} GiB");
+        if (shimOptions.IsManaged)
+            Console.WriteLine($"Supervising llama-shim: bin={shimOptions.BinaryPath} model={shimOptions.ModelPath}");
+        else
+            Console.WriteLine("Running in attach-only mode (external llama-shim)");
 
-        var worker = new HydraHeadWorker(coreHost, corePort, engineUdsPath, headRpcUdsPath, totalVramBytes, headId, slots);
+        var worker = new HydraHeadWorker(
+            coreHost, corePort, engineUdsPath, headRpcUdsPath,
+            totalVramBytes, headId, slots, shimOptions);
         using var cts = new CancellationTokenSource();
         Console.CancelKeyPress += (_, e) => { e.Cancel = true; cts.Cancel(); };
+        using var sigtermReg = !OperatingSystem.IsWindows()
+            ? PosixSignalRegistration.Create(PosixSignal.SIGTERM, ctx =>
+            {
+                ctx.Cancel = true;
+                Console.WriteLine("[Head] Received SIGTERM; initiating graceful shutdown");
+                cts.Cancel();
+            })
+            : null;
 
         try
         {
@@ -51,7 +109,7 @@ class Program
         catch (Exception ex)
         {
             Console.WriteLine($"Fatal error: {ex.Message}");
-            Environment.Exit(1);
+            Environment.ExitCode = 1;
         }
         finally
         {

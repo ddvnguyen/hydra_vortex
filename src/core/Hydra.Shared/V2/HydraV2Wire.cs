@@ -304,6 +304,25 @@ public static class HydraV2Codec
         return id;
     }
 
+    /// <summary>Numeric V2 request IDs pass through; string IDs (such as Main's
+    /// trace GUIDs) get a deterministic FNV-1a 64-bit hash so Core and Head agree
+    /// on the u64 request id across EXEC_REQUEST and ABORT.</summary>
+    public static ulong StableRequestId(string key)
+    {
+        if (!string.IsNullOrEmpty(key) &&
+            ulong.TryParse(key, System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var parsed))
+            return parsed;
+
+        ulong hash = 14695981039346656037UL;
+        foreach (byte b in Encoding.UTF8.GetBytes(key ?? string.Empty))
+        {
+            hash ^= b;
+            hash *= 1099511628211UL;
+        }
+        return hash == 0 ? 1 : hash;
+    }
+
     private static void EnsureSize(ReadOnlySpan<byte> buf, int expected, string name)
     {
         if (buf.Length != expected)

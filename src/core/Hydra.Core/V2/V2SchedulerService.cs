@@ -39,6 +39,11 @@ public sealed class V2SchedulerService : IWorkerScheduler
         _router = router;
         _control = control;
         _log = log;
+        _heads.HeadRebooted += headId =>
+        {
+            var evicted = _directory.EvictHead(headId);
+            _log.Information("v2_head_rebooted Head={Head} EvictedPrefixEntries={Evicted}", headId, evicted);
+        };
         _template = template ?? CompatTuple.Create(
             Environment.GetEnvironmentVariable("HYDRA_V2_ENGINE") ?? "llama-shim",
             Environment.GetEnvironmentVariable("HYDRA_V2_ENGINE_VERSION") ?? "abi1",

@@ -44,6 +44,7 @@ public interface IV2HeadControl
 {
     Task<V2ExecResult> ExecuteAsync(V2ExecRequest request, CancellationToken ct);
     Task EvictSlotAsync(V2HeadInfo head, int slotId, CancellationToken ct);
+    Task AbortAsync(V2HeadInfo head, string requestId, byte reason, CancellationToken ct) => Task.CompletedTask;
 }
 
 /// <summary>
@@ -134,9 +135,15 @@ public sealed class RpcV2HeadControl : IV2HeadControl
                 ? es.GetInt32() : -1;
             return new V2ExecResult(
                 meta.RootElement.GetProperty("slot_id").GetInt32(), 0,
-                ReadTokensAsync(stream, ct), null,
+                ReadTokensAsync(stream, request.Head, request.RequestId, ct), null,
                 meta.RootElement.GetProperty("cached_tokens").GetInt32(),
                 evicted);
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            await TrySendAbortBestEffortAsync(request.Head, request.RequestId, reason: 1);
+            await stream.DisposeAsync();
+            throw;
         }
         catch
         {
@@ -147,29 +154,97 @@ public sealed class RpcV2HeadControl : IV2HeadControl
 
     /// <summary>[u32 len][28B TokenEvent + UTF-8 text]*, then [u32 0]. A connection
     /// that closes before the zero frame is a failed generation, not a short one.</summary>
-    private static async IAsyncEnumerable<byte[]> ReadTokensAsync(
-        NetworkStream stream, [EnumeratorCancellation] CancellationToken ct)
+    private async IAsyncEnumerable<byte[]> ReadTokensAsync(
+        NetworkStream stream, V2HeadInfo head, string requestId, [EnumeratorCancellation] CancellationToken ct)
     {
-        await using var _ = stream;
-        var len = new byte[4];
-        while (true)
+        var completed = false;
+        try
         {
-            await stream.ReadExactlyAsync(len, ct);
-            var n = BinaryPrimitives.ReadUInt32LittleEndian(len);
-            if (n == 0) yield break;
-            if (n < HydraV2Abi.TokenEventSize || n > 1 << 20)
-                throw new InvalidDataException($"bad token frame length {n}");
-            var frame = new byte[n];
-            await stream.ReadExactlyAsync(frame, ct);
-            yield return frame[HydraV2Abi.TokenEventSize..];
+            var len = new byte[4];
+            while (true)
+            {
+                await stream.ReadExactlyAsync(len, ct);
+                var n = BinaryPrimitives.ReadUInt32LittleEndian(len);
+                if (n == 0)
+                {
+                    completed = true;
+                    yield break;
+                }
+                if (n < HydraV2Abi.TokenEventSize || n > 1 << 20)
+                    throw new InvalidDataException($"bad token frame length {n}");
+                var frame = new byte[n];
+                await stream.ReadExactlyAsync(frame, ct);
+                yield return frame[HydraV2Abi.TokenEventSize..];
+            }
         }
+        finally
+        {
+            if (!completed)
+                await TrySendAbortBestEffortAsync(head, requestId, reason: 1);
+            await stream.DisposeAsync();
+        }
+    }
+
+    private async Task TrySendAbortBestEffortAsync(V2HeadInfo head, string requestId, byte reason)
+    {
+        try
+        {
+            using var abortCts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await AbortAsync(head, requestId, reason, abortCts.Token);
+        }
+        catch
+        {
+            // Best-effort: closing the exec stream below still signals EOF to the Head.
+        }
+    }
+
+    public async Task AbortAsync(V2HeadInfo head, string requestId, byte reason, CancellationToken ct)
+    {
+        using var socket = await ConnectAsync(head, ct);
+        await using var stream = new NetworkStream(socket, ownsSocket: false);
+        var key = Encoding.UTF8.GetBytes(requestId);
+        var payload = new byte[HydraV2Abi.AbortSize];
+        HydraV2Codec.WriteAbort(payload, new AbortPayload(HydraV2Codec.StableRequestId(requestId), reason));
+        var buf = new byte[Protocol.REQUEST_HEADER_SIZE + key.Length + payload.Length];
+        Protocol.WriteRequest(buf, Protocol.CreateRequestHeader(
+            OpCode.Abort, (ushort)key.Length, (ulong)payload.Length, 0));
+        key.CopyTo(buf, Protocol.REQUEST_HEADER_SIZE);
+        payload.CopyTo(buf, Protocol.REQUEST_HEADER_SIZE + key.Length);
+        await stream.WriteAsync(buf, ct);
+        var hdr = new byte[Protocol.RESPONSE_HEADER_SIZE];
+        await stream.ReadExactlyAsync(hdr, ct);
     }
 
     private static async Task<Socket> ConnectAsync(V2HeadInfo head, CancellationToken ct)
     {
-        EndPoint ep = head.SocketPath is { Length: > 0 }
-            ? new UnixDomainSocketEndPoint(head.SocketPath)
-            : new DnsEndPoint(head.Host ?? throw new InvalidOperationException($"Head {head.Id} has no endpoint"), head.RpcPort);
+        EndPoint ep;
+        if (head.SocketPath is { Length: > 0 })
+        {
+            ep = new UnixDomainSocketEndPoint(head.SocketPath);
+        }
+        else if (!string.IsNullOrWhiteSpace(head.Host) && head.RpcPort > 0)
+        {
+            ep = new DnsEndPoint(head.Host, head.RpcPort);
+        }
+        else if (!string.IsNullOrWhiteSpace(head.Endpoint))
+        {
+            var raw = head.Endpoint;
+            if (raw.Contains('/') || !raw.Contains(':'))
+            {
+                ep = new UnixDomainSocketEndPoint(raw);
+            }
+            else
+            {
+                var idx = raw.LastIndexOf(':');
+                ep = idx > 0 && int.TryParse(raw[(idx + 1)..], out var port)
+                    ? new DnsEndPoint(raw[..idx], port)
+                    : throw new InvalidOperationException($"Head {head.Id} has invalid endpoint '{raw}'");
+            }
+        }
+        else
+        {
+            throw new InvalidOperationException($"Head {head.Id} has no endpoint");
+        }
         var socket = ep is UnixDomainSocketEndPoint
             ? new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified)
             : new Socket(SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
