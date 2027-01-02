@@ -158,7 +158,10 @@ internal sealed class HeadRpcServer : RpcServer
             if (accepted)
             {
                 // Mid-stream: closing without the zero frame is the failure signal.
-                client.Close();
+                if (client is not null)
+                    client.Close();
+                else
+                    await writer.CompleteAsync(ex);
                 return;
             }
             // Busy = nothing ran here, Core may use another Head.
