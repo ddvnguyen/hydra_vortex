@@ -16,11 +16,15 @@ public class RpcClient : IAsyncDisposable
     internal readonly UnixDomainSocketEndPoint? _udsEndpoint;
     private Socket? _udsSocket;
     private readonly SemaphoreSlim _sync = new(1, 1);
+    private readonly CancellationTokenSource _disposeCts = new();
+    private int _syncRefCount = 1;
     private readonly object _connectLock = new();
     private readonly TimeSpan _requestTimeout;
     private TcpClient? _client;
     private NetworkStream? _stream;
-    private bool _disposed;
+    private volatile bool _disposed;
+
+    public const uint MaxStreamTokenLen = 16 * 1024 * 1024;
 
     private static readonly int[] RetryDelays = [100, 500, 2000];
 
@@ -71,10 +75,24 @@ public class RpcClient : IAsyncDisposable
 
     public async Task ConnectAsync(CancellationToken ct)
     {
+        lock (_connectLock)
+        {
+            if (_disposed)
+                throw new ObjectDisposedException(GetType().FullName);
+        }
+
         if (_udsEndpoint is not null)
         {
             var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            await socket.ConnectAsync(_udsEndpoint, ct);
+            try
+            {
+                await socket.ConnectAsync(_udsEndpoint, ct);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
 
             lock (_connectLock)
             {
@@ -85,7 +103,6 @@ public class RpcClient : IAsyncDisposable
                 }
 
                 var oldStream = _stream;
-                var oldSocket = _udsSocket;
                 _udsSocket = socket;
                 _stream = new NetworkStream(socket, ownsSocket: true);
                 oldStream?.Dispose();
@@ -95,18 +112,26 @@ public class RpcClient : IAsyncDisposable
         }
 
         var client = new TcpClient();
-        await client.ConnectAsync(_host!, _port, ct);
-
-        // #470: aggressive TCP keepalive bounds half-open socket detection to
-        // ~15s when the connection is idle (head container redeploys replace the
-        // peer without FIN/RST through pasta forwarding). Data flow resets the
-        // idle timer, so long prefill streams are unaffected.
-        client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
-        if (OperatingSystem.IsLinux())
+        try
         {
-            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 5);
-            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
-            client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 2);
+            await client.ConnectAsync(_host!, _port, ct);
+
+            // #470: aggressive TCP keepalive bounds half-open socket detection to
+            // ~15s when the connection is idle (head container redeploys replace the
+            // peer without FIN/RST through pasta forwarding). Data flow resets the
+            // idle timer, so long prefill streams are unaffected.
+            client.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.KeepAlive, true);
+            if (OperatingSystem.IsLinux())
+            {
+                client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveTime, 5);
+                client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveInterval, 5);
+                client.Client.SetSocketOption(SocketOptionLevel.Tcp, SocketOptionName.TcpKeepAliveRetryCount, 2);
+            }
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
         }
 
         lock (_connectLock)
@@ -143,49 +168,51 @@ public class RpcClient : IAsyncDisposable
         TimeSpan? requestTimeoutOverride,
         TimeSpan? payloadIdleBudget)
     {
-        // #470: PREFILL needs a raised ceiling (compute ~175s at 28K tokens +
-        // multi-GB KV transfer) AND an idle-based payload budget (see
-        // ReadPayloadIdleAsync). All other callers keep the default 180s.
-        var effectiveTimeout = requestTimeoutOverride ?? _requestTimeout;
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(effectiveTimeout);
+        if (!TryAcquireSyncRef())
+            throw new ObjectDisposedException(GetType().FullName);
 
-        await WaitForTurnAsync(op, timeoutCts.Token, ct);
         try
         {
-            return await SendAndReceiveAsync(op, key, payload, traceId,
-                timeoutCts, effectiveTimeout, payloadIdleBudget, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            // Cancelled mid-request: the wire may hold a half-written request or a
-            // half-read response — the persistent connection is desynced. Drop it
-            // so the next request starts on a fresh socket instead of misframing.
-            DropConnection();
-            if (!ct.IsCancellationRequested)
+            // #470: PREFILL needs a raised ceiling (compute ~175s at 28K tokens +
+            // multi-GB KV transfer) AND an idle-based payload budget (see
+            // ReadPayloadIdleAsync). All other callers keep the default 180s.
+            var effectiveTimeout = requestTimeoutOverride ?? _requestTimeout;
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+            timeoutCts.CancelAfter(effectiveTimeout);
+
+            await WaitForTurnAsync(op, timeoutCts.Token, ct, effectiveTimeout);
+            try
+            {
+                return await SendAndReceiveAsync(op, key, payload, traceId,
+                    timeoutCts, effectiveTimeout, payloadIdleBudget, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled mid-request: the wire may hold a half-written request or a
+                // half-read response — the persistent connection is desynced. Drop it
+                // so the next request starts on a fresh socket instead of misframing.
+                DropConnection();
+                if (ct.IsCancellationRequested)
+                    throw;
+                if (_disposed)
+                    throw new ObjectDisposedException(GetType().FullName);
                 throw NewTimeout(op, effectiveTimeout);
-            throw;
-        }
-        catch (InvalidDataException)
-        {
-            // Framing error (e.g. response payload length out of range, #594): the
-            // frame was rejected without consuming its body, so the persistent
-            // socket is misaligned. Retrying on it reads garbage (observed: a
-            // 272728361713580032-byte bogus length on the retry). Drop it so the
-            // caller's retry logic re-requests on a fresh connection.
-            DropConnection();
-            throw;
-        }
-        catch (EndOfStreamException)
-        {
-            // Mid-response EOF: the peer closed after a partial frame, so socket
-            // state is untrustworthy. Drop it; callers retry on a fresh connection.
-            DropConnection();
-            throw;
+            }
+            catch (Exception)
+            {
+                // Fatal transport, framing, or EOF failure (including exhausted retries):
+                // drop the persistent socket so the next request starts clean.
+                DropConnection();
+                throw;
+            }
+            finally
+            {
+                _sync.Release();
+            }
         }
         finally
         {
-            _sync.Release();
+            ReleaseSyncRef();
         }
     }
 
@@ -193,157 +220,212 @@ public class RpcClient : IAsyncDisposable
         OpCode op, string key, Stream body, long bodyLen,
         string traceId, CancellationToken ct)
     {
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(_requestTimeout);
+        if (!TryAcquireSyncRef())
+            throw new ObjectDisposedException(GetType().FullName);
 
-        await WaitForTurnAsync(op, timeoutCts.Token, ct);
         try
         {
-            return await SendAndReceiveStreamBodyAsync(op, key, body, bodyLen, traceId, timeoutCts.Token);
-        }
-        catch (OperationCanceledException)
-        {
-            DropConnection(); // mid-request cancel — connection desynced
-            if (!ct.IsCancellationRequested)
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+            timeoutCts.CancelAfter(_requestTimeout);
+
+            await WaitForTurnAsync(op, timeoutCts.Token, ct, _requestTimeout);
+            try
+            {
+                return await SendAndReceiveStreamBodyAsync(op, key, body, bodyLen, traceId, timeoutCts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                DropConnection(); // mid-request cancel — connection desynced
+                if (ct.IsCancellationRequested)
+                    throw;
+                if (_disposed)
+                    throw new ObjectDisposedException(GetType().FullName);
                 throw NewTimeout(op);
-            throw;
-        }
-        catch (InvalidDataException)
-        {
-            // Framing error — connection desynced, drop before rethrow (see RequestAsync).
-            DropConnection();
-            throw;
-        }
-        catch (EndOfStreamException)
-        {
-            // Mid-response EOF — connection state untrustworthy, drop before rethrow.
-            DropConnection();
-            throw;
+            }
+            catch (Exception)
+            {
+                // Fatal transport, framing, EOF, or stream read failure — drop before rethrow.
+                DropConnection();
+                throw;
+            }
+            finally
+            {
+                _sync.Release();
+            }
         }
         finally
         {
-            _sync.Release();
+            ReleaseSyncRef();
         }
     }
 
-    private async Task WaitForTurnAsync(OpCode op, CancellationToken linkedToken, CancellationToken callerCt)
+    private bool TryAcquireSyncRef()
     {
+        while (true)
+        {
+            var count = Volatile.Read(ref _syncRefCount);
+            if (count <= 0)
+                return false;
+            if (Interlocked.CompareExchange(ref _syncRefCount, count + 1, count) == count)
+                return true;
+        }
+    }
+
+    private void ReleaseSyncRef()
+    {
+        if (Interlocked.Decrement(ref _syncRefCount) == 0)
+        {
+            _sync.Dispose();
+            _disposeCts.Dispose();
+        }
+    }
+
+    private async Task WaitForTurnAsync(
+        OpCode op, CancellationToken linkedToken, CancellationToken callerCt, TimeSpan? effectiveTimeout = null)
+    {
+        if (_disposed)
+            throw new ObjectDisposedException(GetType().FullName);
+
         try
         {
             await _sync.WaitAsync(linkedToken);
         }
         catch (OperationCanceledException) when (!callerCt.IsCancellationRequested)
         {
-            // #470: timed out waiting behind the in-flight request. The holder may
-            // itself be wedged on a dead/half-open socket; if it never errors, the
-            // shared connection stays poisoned and every waiter times out in turn
-            // (observed: 6x EnginePrefill timeouts, zero reconnects). Drop the
-            // connection NOW: the holder's next I/O throws ODE, its finally
-            // releases _sync, and the next request reconnects fresh. Trade-off: a
-            // legitimately long concurrent request (cold prefill >180s) may be
-            // aborted once and retried by its caller — cheap vs a permanent wedge.
-            DropConnection();
-            throw NewTimeout(op);
+            if (_disposed)
+                throw new ObjectDisposedException(GetType().FullName);
+            // Do NOT drop the connection here: the active _sync holder enforces its
+            // own timeoutCts ceiling/idle budget and must not be aborted by a queued
+            // caller with a shorter timeout.
+            throw NewTimeout(op, effectiveTimeout);
         }
     }
 
     private TimeoutException NewTimeout(OpCode op, TimeSpan? effective = null)
     {
         var timeout = effective ?? _requestTimeout;
-        return new($"RPC {op} to {_host}:{_port} timed out after {timeout.TotalSeconds:F0}s");
+        var target = _udsEndpoint is not null ? _udsEndpoint.ToString() : $"{_host}:{_port}";
+        return new($"RPC {op} to {target} timed out after {timeout.TotalSeconds:F0}s");
     }
 
     public async IAsyncEnumerable<byte[]> RequestStreamAsync(
         OpCode op, string key, ReadOnlyMemory<byte> payload,
         string traceId, [System.Runtime.CompilerServices.EnumeratorCancellation] CancellationToken ct)
     {
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(_requestTimeout);
-        var token = timeoutCts.Token;
+        if (!TryAcquireSyncRef())
+            throw new ObjectDisposedException(GetType().FullName);
 
-        await WaitForTurnAsync(op, token, ct);
-        var completed = false;
         try
         {
-            await EnsureConnectedAsync(token);
-            await SendRequestAsync(op, key, payload, traceId, token);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+            timeoutCts.CancelAfter(_requestTimeout);
+            var token = timeoutCts.Token;
 
-            var headerBuf = new byte[Protocol.RESPONSE_HEADER_SIZE];
-            await ReadExactAsync(_stream!, headerBuf, token);
-
-            var header = Protocol.ReadResponse(headerBuf);
-            if (header.Status != (byte)StatusCode.Ok)
+            await WaitForTurnAsync(op, token, ct, _requestTimeout);
+            var completed = false;
+            try
             {
-                var meta = await ReadMetaAsync(_stream!, header.MetaLen, token);
-                completed = true; // error frame fully consumed — connection still in sync
-                throw new InvalidDataException(
-                    $"RPC error (status=0x{header.Status:X2}): {meta}");
-            }
+                var stream = await EnsureConnectedAsync(token);
+                await SendRequestAsync(stream, op, key, payload, traceId, token);
 
-            if (header.MetaLen > 0)
-            {
-                var metaBuf = new byte[header.MetaLen];
-                await ReadExactAsync(_stream!, metaBuf, token);
-            }
+                var headerBuf = new byte[Protocol.RESPONSE_HEADER_SIZE];
+                await ReadExactAsync(stream, headerBuf, token);
 
-            // For streaming RPC (EngineDecode), PayloadLen=0 and tokens are streamed
-            // as 4-byte length + N-byte token until connection is closed.
-            // For non-streaming RPC, PayloadLen > 0 and we read that many bytes.
-            if (header.PayloadLen > 0)
-            {
-                var remaining = (long)header.PayloadLen;
-                var buf = new byte[65536];
-
-                while (remaining > 0)
+                var header = Protocol.ReadResponse(headerBuf);
+                if (header.Status != (byte)StatusCode.Ok)
                 {
-                    var toRead = (int)Math.Min(buf.Length, remaining);
-                    var read = await _stream!.ReadAsync(buf.AsMemory(0, toRead), token);
-                    if (read == 0)
-                        throw new EndOfStreamException("Connection closed while reading stream response");
-                    remaining -= read;
-                    yield return buf[..read];
+                    var meta = header.MetaLen > 0
+                        ? await ReadMetaAsync(stream, header.MetaLen, token)
+                        : string.Empty;
+                    if (header.PayloadLen == 0)
+                        completed = true; // error frame fully consumed — connection still in sync
+                    throw new InvalidDataException(
+                        $"RPC error (status=0x{header.Status:X2}): {meta}");
+                }
+
+                if (header.MetaLen > 0)
+                {
+                    var metaBuf = new byte[header.MetaLen];
+                    await ReadExactAsync(stream, metaBuf, token);
+                }
+
+                // For streaming RPC (EngineDecode), PayloadLen=0 and tokens are streamed
+                // as 4-byte length + N-byte token until connection is closed.
+                // For non-streaming RPC, PayloadLen > 0 and we read that many bytes.
+                if (header.PayloadLen > 0)
+                {
+                    var remaining = (long)header.PayloadLen;
+                    var buf = new byte[65536];
+
+                    while (remaining > 0)
+                    {
+                        var toRead = (int)Math.Min(buf.Length, remaining);
+                        var read = await stream.ReadAsync(buf.AsMemory(0, toRead), token);
+                        if (read == 0)
+                            throw new EndOfStreamException("Connection closed while reading stream response");
+                        remaining -= read;
+                        yield return buf[..read];
+                    }
+                }
+                else
+                {
+                    // Streaming RPC: read tokens as 4-byte length + N-byte token
+                    var lenBuf = new byte[4];
+                    while (true)
+                    {
+                        // Exact-read 4-byte length prefix (clean EOF only at 0 bytes read)
+                        var lenOffset = 0;
+                        while (lenOffset < 4)
+                        {
+                            var read = await stream.ReadAsync(lenBuf.AsMemory(lenOffset, 4 - lenOffset), token);
+                            if (read == 0)
+                            {
+                                if (lenOffset == 0)
+                                    goto StreamDone;
+                                throw new EndOfStreamException("Incomplete token length");
+                            }
+                            lenOffset += read;
+                        }
+
+                        var tokenLen = BinaryPrimitives.ReadUInt32LittleEndian(lenBuf);
+                        if (tokenLen == 0)
+                            continue; // Skip empty tokens
+                        if (tokenLen > MaxStreamTokenLen)
+                            throw new InvalidDataException(
+                                $"Stream token length out of range: {tokenLen} bytes (max {MaxStreamTokenLen})");
+
+                        // Exact-read token bytes
+                        var tokenBuf = new byte[tokenLen];
+                        await ReadExactAsync(stream, tokenBuf, token);
+
+                        yield return tokenBuf;
+                    }
+                    StreamDone:
+                    DropConnection(); // Peer closed stream; drop half-closed socket cleanly
+                }
+
+                completed = true;
+            }
+            finally
+            {
+                // Incomplete exit (timeout, error, or caller abandoning the enumeration
+                // mid-stream) leaves unread payload bytes on the wire — the persistent
+                // connection is desynced and must be dropped.
+                if (!completed)
+                    DropConnection();
+                _sync.Release();
+
+                if (!completed && token.IsCancellationRequested && !ct.IsCancellationRequested)
+                {
+                    if (_disposed)
+                        throw new ObjectDisposedException(GetType().FullName);
+                    throw NewTimeout(op);
                 }
             }
-            else
-            {
-                // Streaming RPC: read tokens as 4-byte length + N-byte token
-                var lenBuf = new byte[4];
-                while (true)
-                {
-                    // Read 4-byte length
-                    var lenRead = await _stream!.ReadAsync(lenBuf.AsMemory(0, 4), token);
-                    if (lenRead == 0)
-                        break; // Connection closed
-                    if (lenRead < 4)
-                        throw new EndOfStreamException("Incomplete token length");
-
-                    var tokenLen = BitConverter.ToUInt32(lenBuf, 0);
-                    if (tokenLen == 0)
-                        continue; // Skip empty tokens
-
-                    // Read token bytes
-                    var tokenBuf = new byte[tokenLen];
-                    var tokenRead = await _stream!.ReadAsync(tokenBuf.AsMemory(0, (int)tokenLen), token);
-                    if (tokenRead < tokenLen)
-                        throw new EndOfStreamException("Incomplete token data");
-
-                    yield return tokenBuf;
-                }
-            }
-
-            completed = true;
         }
         finally
         {
-            // Incomplete exit (timeout, error, or caller abandoning the enumeration
-            // mid-stream) leaves unread payload bytes on the wire — the persistent
-            // connection is desynced and must be dropped.
-            if (!completed)
-                DropConnection();
-            _sync.Release();
-
-            if (!completed && token.IsCancellationRequested && !ct.IsCancellationRequested)
-                throw NewTimeout(op);
+            ReleaseSyncRef();
         }
     }
 
@@ -352,28 +434,29 @@ public class RpcClient : IAsyncDisposable
         string traceId, CancellationTokenSource timeoutCts, TimeSpan effectiveTimeout,
         TimeSpan? payloadIdleBudget, CancellationToken ct)
     {
+        var token = timeoutCts.Token;
         var attempts = 0;
 
         while (true)
         {
             try
             {
-                await EnsureConnectedAsync(ct);
-                await SendRequestAsync(op, key, payload, traceId, ct);
+                var stream = await EnsureConnectedAsync(token);
+                await SendRequestAsync(stream, op, key, payload, traceId, token);
 
                 var headerBuf = new byte[Protocol.RESPONSE_HEADER_SIZE];
-                await ReadExactAsync(_stream!, headerBuf, ct);
+                await ReadExactAsync(stream, headerBuf, token);
 
                 var header = Protocol.ReadResponse(headerBuf);
                 var meta = header.MetaLen > 0
-                    ? await ReadMetaAsync(_stream!, header.MetaLen, ct)
+                    ? await ReadMetaAsync(stream, header.MetaLen, token)
                     : null;
 
                 var payloadBytes = header.PayloadLen > 0
                     ? payloadIdleBudget.HasValue
-                        ? await ReadPayloadIdleAsync(_stream!, (long)header.PayloadLen,
+                        ? await ReadPayloadIdleAsync(stream, (long)header.PayloadLen,
                             timeoutCts, payloadIdleBudget.Value, ct)
-                        : await ReadPayloadAsync(_stream!, (long)header.PayloadLen, ct)
+                        : await ReadPayloadAsync(stream, (long)header.PayloadLen, token)
                     : [];
 
                 return new RpcResponse(header.Status, meta, payloadBytes);
@@ -381,20 +464,20 @@ public class RpcClient : IAsyncDisposable
             catch (IOException) when (attempts < RetryDelays.Length)
             {
                 attempts++;
-                await Task.Delay(RetryDelays[attempts - 1], ct);
-                await ReconnectAsync(ct);
+                await Task.Delay(RetryDelays[attempts - 1], token);
+                await ReconnectAsync(token);
             }
             catch (EndOfStreamException) when (attempts < RetryDelays.Length)
             {
                 attempts++;
-                await Task.Delay(RetryDelays[attempts - 1], ct);
-                await ReconnectAsync(ct);
+                await Task.Delay(RetryDelays[attempts - 1], token);
+                await ReconnectAsync(token);
             }
             catch (SocketException) when (attempts < RetryDelays.Length)
             {
                 attempts++;
-                await Task.Delay(RetryDelays[attempts - 1], ct);
-                await ReconnectAsync(ct);
+                await Task.Delay(RetryDelays[attempts - 1], token);
+                await ReconnectAsync(token);
             }
         }
     }
@@ -403,13 +486,16 @@ public class RpcClient : IAsyncDisposable
         OpCode op, string key, Stream body, long bodyLen,
         string traceId, CancellationToken ct)
     {
+        var startPosition = body.CanSeek ? body.Position : 0L;
         var attempts = 0;
 
         while (true)
         {
+            var bodyReadStarted = false;
+            var bodyEndedEarly = false;
             try
             {
-                await EnsureConnectedAsync(ct);
+                var stream = await EnsureConnectedAsync(ct);
 
                 var keyBytes = Encoding.UTF8.GetBytes(key);
                 var traceBytes = Encoding.UTF8.GetBytes(traceId);
@@ -420,82 +506,59 @@ public class RpcClient : IAsyncDisposable
                 var headerBuf = new byte[Protocol.REQUEST_HEADER_SIZE];
                 Protocol.WriteRequest(headerBuf, header);
 
-                await _stream!.WriteAsync(headerBuf, ct);
+                await stream.WriteAsync(headerBuf, ct);
                 if (keyBytes.Length > 0)
-                    await _stream.WriteAsync(keyBytes, ct);
+                    await stream.WriteAsync(keyBytes, ct);
                 if (traceBytes.Length > 0)
-                    await _stream.WriteAsync(traceBytes, ct);
-                await _stream.FlushAsync(ct);
+                    await stream.WriteAsync(traceBytes, ct);
+                await stream.FlushAsync(ct);
 
                 var buffer = new byte[65536];
                 long remaining = bodyLen;
                 while (remaining > 0)
                 {
+                    bodyReadStarted = true;
                     var toRead = (int)Math.Min(buffer.Length, remaining);
                     var read = await body.ReadAsync(buffer.AsMemory(0, toRead), ct);
                     if (read == 0)
+                    {
+                        bodyEndedEarly = true;
                         throw new EndOfStreamException(
                             $"Stream ended early ({remaining} bytes remaining)");
-                    await _stream.WriteAsync(buffer.AsMemory(0, read), ct);
+                    }
+                    await stream.WriteAsync(buffer.AsMemory(0, read), ct);
                     remaining -= read;
                 }
-                await _stream.FlushAsync(ct);
+                await stream.FlushAsync(ct);
 
                 var responseHeaderBuf = new byte[Protocol.RESPONSE_HEADER_SIZE];
-                await ReadExactAsync(_stream, responseHeaderBuf, ct);
+                await ReadExactAsync(stream, responseHeaderBuf, ct);
                 var rh = Protocol.ReadResponse(responseHeaderBuf);
                 var meta = rh.MetaLen > 0
-                    ? await ReadMetaAsync(_stream, rh.MetaLen, ct)
+                    ? await ReadMetaAsync(stream, rh.MetaLen, ct)
                     : null;
                 var payload = rh.PayloadLen > 0
-                    ? await ReadPayloadAsync(_stream, (long)rh.PayloadLen, ct)
+                    ? await ReadPayloadAsync(stream, (long)rh.PayloadLen, ct)
                     : [];
 
                 return new RpcResponse(rh.Status, meta, payload);
             }
-            catch (IOException) when (attempts < RetryDelays.Length)
+            catch (Exception ex) when (ex is IOException or EndOfStreamException or SocketException
+                && attempts < RetryDelays.Length
+                && !bodyEndedEarly
+                && (!bodyReadStarted || body.CanSeek))
             {
                 attempts++;
-                if (attempts < RetryDelays.Length)
-                {
-                    await Task.Delay(RetryDelays[attempts - 1], ct);
-                    await ReconnectAsync(ct);
-                }
-                else
-                {
-                    throw;
-                }
-            }
-            catch (EndOfStreamException) when (attempts < RetryDelays.Length)
-            {
-                attempts++;
-                if (attempts < RetryDelays.Length)
-                {
-                    await Task.Delay(RetryDelays[attempts - 1], ct);
-                    await ReconnectAsync(ct);
-                }
-                else
-                {
-                    throw;
-                }
-            }
-            catch (SocketException) when (attempts < RetryDelays.Length)
-            {
-                attempts++;
-                if (attempts < RetryDelays.Length)
-                {
-                    await Task.Delay(RetryDelays[attempts - 1], ct);
-                    await ReconnectAsync(ct);
-                }
-                else
-                {
-                    throw;
-                }
+                if (body.CanSeek)
+                    body.Position = startPosition;
+                await Task.Delay(RetryDelays[attempts - 1], ct);
+                await ReconnectAsync(ct);
             }
         }
     }
 
-    private async Task SendRequestAsync(
+    private static async Task SendRequestAsync(
+        NetworkStream stream,
         OpCode op, string key, ReadOnlyMemory<byte> payload,
         string traceId, CancellationToken ct)
     {
@@ -508,35 +571,50 @@ public class RpcClient : IAsyncDisposable
         var headerBuf = new byte[Protocol.REQUEST_HEADER_SIZE];
         Protocol.WriteRequest(headerBuf, header);
 
-        await _stream!.WriteAsync(headerBuf, ct);
+        await stream.WriteAsync(headerBuf, ct);
         if (keyBytes.Length > 0)
-            await _stream.WriteAsync(keyBytes, ct);
+            await stream.WriteAsync(keyBytes, ct);
         if (traceBytes.Length > 0)
-            await _stream.WriteAsync(traceBytes, ct);
+            await stream.WriteAsync(traceBytes, ct);
         if (payload.Length > 0)
-            await _stream.WriteAsync(payload, ct);
+            await stream.WriteAsync(payload, ct);
 
-        await _stream.FlushAsync(ct);
+        await stream.FlushAsync(ct);
     }
 
-    private async Task EnsureConnectedAsync(CancellationToken ct)
+    private async Task<NetworkStream> EnsureConnectedAsync(CancellationToken ct)
     {
-        if (_udsEndpoint is not null)
+        lock (_connectLock)
         {
-            if (_udsSocket is { Connected: true } && _udsSocket.Available == 0 && _stream is not null)
-                return;
-            await ConnectAsync(ct);
-            return;
+            if (_disposed)
+                throw new ObjectDisposedException(GetType().FullName);
+
+            if (_udsEndpoint is not null)
+            {
+                if (_udsSocket is { Connected: true } && _udsSocket.Available == 0 && _stream is not null)
+                    return _stream;
+            }
+            else
+            {
+                // #470: Socket.Connected returns true for a half-open socket (peer replaced
+                // without FIN/RST — e.g. head container redeploy through pasta forwarding),
+                // so it is NOT a liveness signal. Additionally, a non-zero Available at
+                // request start means leftover unread bytes on the wire (requests are
+                // serialized by _sync, so no legit response can be mid-flight here) — the
+                // connection is desynced and must be rebuilt. Both cases reconnect fresh.
+                if (_client is { Connected: true } && _client.Available == 0 && _stream is not null)
+                    return _stream;
+            }
         }
-        // #470: Socket.Connected returns true for a half-open socket (peer replaced
-        // without FIN/RST — e.g. head container redeploy through pasta forwarding),
-        // so it is NOT a liveness signal. Additionally, a non-zero Available at
-        // request start means leftover unread bytes on the wire (requests are
-        // serialized by _sync, so no legit response can be mid-flight here) — the
-        // connection is desynced and must be rebuilt. Both cases reconnect fresh.
-        if (_client is { Connected: true } && _client.Available == 0)
-            return;
+
         await ConnectAsync(ct);
+
+        lock (_connectLock)
+        {
+            if (_disposed || _stream is null)
+                throw new ObjectDisposedException(GetType().FullName);
+            return _stream;
+        }
     }
 
     private async Task ReconnectAsync(CancellationToken ct)
@@ -789,59 +867,47 @@ public class RpcClient : IAsyncDisposable
         Action<long> onPayloadLen,
         Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> onChunk)
     {
-        var effectiveTimeout = requestTimeoutOverride ?? _requestTimeout;
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(effectiveTimeout);
+        if (!TryAcquireSyncRef())
+            throw new ObjectDisposedException(GetType().FullName);
 
-        await WaitForTurnAsync(op, timeoutCts.Token, ct);
         try
         {
-            return await SendAndReceiveChunkedAsync(op, key, payload, traceId,
-                timeoutCts, payloadIdleBudget, onMeta, onPayloadLen, onChunk, ct);
-        }
-        catch (OperationCanceledException)
-        {
-            // Cancelled mid-request — the wire may hold a half-read response
-            // (and the caller's store push aborts via its own cancellation).
-            DropConnection();
-            if (!ct.IsCancellationRequested)
+            var effectiveTimeout = requestTimeoutOverride ?? _requestTimeout;
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+            timeoutCts.CancelAfter(effectiveTimeout);
+
+            await WaitForTurnAsync(op, timeoutCts.Token, ct, effectiveTimeout);
+            try
+            {
+                return await SendAndReceiveChunkedAsync(op, key, payload, traceId,
+                    timeoutCts, payloadIdleBudget, onMeta, onPayloadLen, onChunk, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelled mid-request — the wire may hold a half-read response
+                // (and the caller's store push aborts via its own cancellation).
+                DropConnection();
+                if (ct.IsCancellationRequested)
+                    throw;
+                if (_disposed)
+                    throw new ObjectDisposedException(GetType().FullName);
                 throw NewTimeout(op, effectiveTimeout);
-            throw;
-        }
-        catch (InvalidDataException)
-        {
-            DropConnection();
-            throw;
-        }
-        catch (EndOfStreamException)
-        {
-            DropConnection();
-            throw;
-        }
-        catch (SocketException)
-        {
-            DropConnection();
-            throw;
-        }
-        catch (IOException)
-        {
-            // #470: a mid-payload IOException (e.g. the caller's onChunk hitting
-            // ENOSPC on the L1 tmpfs cache write) must drop the connection — the
-            // wire holds a half-consumed frame, and a retry reusing this socket
-            // would misread the leftover bytes as a response header (garbage 12B
-            // length → ValidatePayloadLen → engine EPIPE → prefill_rpc_error_
-            // exhausted). Parity with RequestAsync's transport-error handling;
-            // here there is no replayable retry, so drop + rethrow. No
-            // ObjectDisposedException catch, mirroring RequestAsync: requests
-            // are serialized by _sync, and a concurrent DropConnection already
-            // closed the socket (DropConnection is idempotent), so ODE needs no
-            // extra hygiene here.
-            DropConnection();
-            throw;
+            }
+            catch (Exception)
+            {
+                // Any fatal transport, framing, EOF, or callback (onMeta / onPayloadLen / onChunk)
+                // error leaves a half-consumed frame on the wire — drop the connection before rethrow.
+                DropConnection();
+                throw;
+            }
+            finally
+            {
+                _sync.Release();
+            }
         }
         finally
         {
-            _sync.Release();
+            ReleaseSyncRef();
         }
     }
 
@@ -851,15 +917,16 @@ public class RpcClient : IAsyncDisposable
         TimeSpan? payloadIdleBudget, Action<string>? onMeta, Action<long> onPayloadLen,
         Func<ReadOnlyMemory<byte>, CancellationToken, ValueTask> onChunk, CancellationToken ct)
     {
-        await EnsureConnectedAsync(ct);
-        await SendRequestAsync(op, key, payload, traceId, ct);
+        var token = timeoutCts.Token;
+        var stream = await EnsureConnectedAsync(token);
+        await SendRequestAsync(stream, op, key, payload, traceId, token);
 
         var headerBuf = new byte[Protocol.RESPONSE_HEADER_SIZE];
-        await ReadExactAsync(_stream!, headerBuf, ct);
+        await ReadExactAsync(stream, headerBuf, token);
 
         var header = Protocol.ReadResponse(headerBuf);
         var meta = header.MetaLen > 0
-            ? await ReadMetaAsync(_stream!, header.MetaLen, ct)
+            ? await ReadMetaAsync(stream, header.MetaLen, token)
             : null;
 
         // The response meta (n_past, state_size, kv_hash_str, model identity)
@@ -874,7 +941,7 @@ public class RpcClient : IAsyncDisposable
         onPayloadLen((long)header.PayloadLen);
         if (header.PayloadLen > 0)
         {
-            await ReadPayloadChunkedAsync(_stream!, (long)header.PayloadLen,
+            await ReadPayloadChunkedAsync(stream, (long)header.PayloadLen,
                 onChunk, timeoutCts, payloadIdleBudget ?? TimeSpan.FromSeconds(60), ct);
         }
         return new RpcResponse(header.Status, meta, []);
@@ -931,169 +998,173 @@ public class RpcClient : IAsyncDisposable
         ReadOnlyMemory<byte> kvBlob,
         string traceId, CancellationToken ct)
     {
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(_requestTimeout);
+        if (!TryAcquireSyncRef())
+            throw new ObjectDisposedException(GetType().FullName);
 
-        await WaitForTurnAsync(OpCode.EngineDecode, timeoutCts.Token, ct);
         try
         {
-            await EnsureConnectedAsync(timeoutCts.Token);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+            timeoutCts.CancelAfter(_requestTimeout);
 
-            // Build prompt segment (the actual user content, outside the header).
-            // Always send the full prompt — Core has no tokenizer, so only the
-            // engine can compute a token-accurate delta via get_common_prefix.
-            var promptBytes = messagesJson != null
-                ? Encoding.UTF8.GetBytes(messagesJson)
-                : Array.Empty<byte>();
-            var promptHash = XxHash3.HashToUInt64(promptBytes);
-            var promptHashStr = $"xxh3:{promptHash:x16}";
-
-            // Build KV segment — hash the memory in place, NO ToArray() copy
-            // (#470: the blob is 2.3 GB today, 10 GB target; the old copy
-            // doubled coordinator peak RAM during decode).
-            var kvLen = kvBlob.Length;
-            var kvHash = kvLen > 0 ? XxHash3.HashToUInt64(kvBlob.Span) : 0UL;
-            var kvHashStr = kvLen > 0 ? $"xxh3:{kvHash:x16}" : "";
-
-            // Build control header (v3) — 32 KiB cap applies here only.
-            // This carries control data, not user content.
-            var headerObj = new Dictionary<string, object>
+            await WaitForTurnAsync(OpCode.EngineDecode, timeoutCts.Token, ct, _requestTimeout);
+            try
             {
-                ["v"] = 3,
-                ["model"] = modelAlias ?? "",
-                ["kv_metadata"] = new Dictionary<string, object>
+                var netStream = await EnsureConnectedAsync(timeoutCts.Token);
+
+                // Build prompt segment (the actual user content, outside the header).
+                // Always send the full prompt — Core has no tokenizer, so only the
+                // engine can compute a token-accurate delta via get_common_prefix.
+                var promptBytes = messagesJson != null
+                    ? Encoding.UTF8.GetBytes(messagesJson)
+                    : Array.Empty<byte>();
+                var promptHash = XxHash3.HashToUInt64(promptBytes);
+                var promptHashStr = $"xxh3:{promptHash:x16}";
+
+                // Build KV segment — hash the memory in place, NO ToArray() copy
+                // (#470: the blob is 2.3 GB today, 10 GB target; the old copy
+                // doubled coordinator peak RAM during decode).
+                var kvLen = kvBlob.Length;
+                var kvHash = kvLen > 0 ? XxHash3.HashToUInt64(kvBlob.Span) : 0UL;
+                var kvHashStr = kvLen > 0 ? $"xxh3:{kvHash:x16}" : "";
+
+                // Build control header (v3) — 32 KiB cap applies here only.
+                // This carries control data, not user content.
+                var headerObj = new Dictionary<string, object>
                 {
-                    ["n_past"] = nPast,
-                    ["tokenizer"] = kvTokenizer ?? "",
-                    ["model_name"] = kvModelName ?? "",
-                    ["model_quant"] = kvModelQuant ?? "",
-                    ["model_capabilities"] = kvModelCapabilities
-                },
-                ["model_metadata"] = new Dictionary<string, object>
-                {
-                    ["tokenizer"] = modelTokenizer ?? "",
-                    ["model_name"] = modelName ?? "",
-                    ["model_quant"] = modelQuant ?? "",
-                    ["model_capabilities"] = modelCapabilities
-                },
-                ["generation"] = new Dictionary<string, object>
-                {
-                    ["n_predict"] = nPredict,
-                    ["sampling"] = samplingJson != null
-                        ? JsonSerializer.Deserialize<object>(samplingJson)
-                        : new Dictionary<string, object>(),
-                    ["stop"] = Array.Empty<string>(),
-                    ["stream"] = stream,
-                    ["chat_syntax"] = "",
-                    ["oaicompat_model"] = modelAlias ?? ""
-                },
-                ["segments"] = new List<Dictionary<string, object>>
-                {
-                    new()
+                    ["v"] = 3,
+                    ["model"] = modelAlias ?? "",
+                    ["kv_metadata"] = new Dictionary<string, object>
                     {
-                        ["id"] = "prompt",
-                        ["offset"] = 0,
-                        ["len"] = promptBytes.Length,
-                        ["hash"] = promptHashStr
+                        ["n_past"] = nPast,
+                        ["tokenizer"] = kvTokenizer ?? "",
+                        ["model_name"] = kvModelName ?? "",
+                        ["model_quant"] = kvModelQuant ?? "",
+                        ["model_capabilities"] = kvModelCapabilities
                     },
-                    new()
+                    ["model_metadata"] = new Dictionary<string, object>
                     {
-                        ["id"] = "kv",
-                        ["offset"] = promptBytes.Length,
-                        ["len"] = kvLen,
-                        ["hash"] = kvHashStr
+                        ["tokenizer"] = modelTokenizer ?? "",
+                        ["model_name"] = modelName ?? "",
+                        ["model_quant"] = modelQuant ?? "",
+                        ["model_capabilities"] = modelCapabilities
+                    },
+                    ["generation"] = new Dictionary<string, object>
+                    {
+                        ["n_predict"] = nPredict,
+                        ["sampling"] = samplingJson != null
+                            ? JsonSerializer.Deserialize<object>(samplingJson)!
+                            : new Dictionary<string, object>(),
+                        ["stop"] = Array.Empty<string>(),
+                        ["stream"] = stream,
+                        ["chat_syntax"] = "",
+                        ["oaicompat_model"] = modelAlias ?? ""
+                    },
+                    ["segments"] = new List<Dictionary<string, object>>
+                    {
+                        new()
+                        {
+                            ["id"] = "prompt",
+                            ["offset"] = 0,
+                            ["len"] = promptBytes.Length,
+                            ["hash"] = promptHashStr
+                        },
+                        new()
+                        {
+                            ["id"] = "kv",
+                            ["offset"] = promptBytes.Length,
+                            ["len"] = kvLen,
+                            ["hash"] = kvHashStr
+                        }
                     }
-                }
-            };
-            var hdrJsonBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(headerObj));
+                };
+                var hdrJsonBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(headerObj));
 
-            if (hdrJsonBytes.Length > 32768)
-                throw new InvalidOperationException(
-                    $"Merged DECODE control header exceeds 32 KiB ({hdrJsonBytes.Length} bytes)");
-            if (hdrJsonBytes.Length == 0)
-                throw new InvalidOperationException("Merged DECODE control header is empty");
+                if (hdrJsonBytes.Length > 32768)
+                    throw new InvalidOperationException(
+                        $"Merged DECODE control header exceeds 32 KiB ({hdrJsonBytes.Length} bytes)");
+                if (hdrJsonBytes.Length == 0)
+                    throw new InvalidOperationException("Merged DECODE control header is empty");
 
-            // Compute xxh3-64 hash of the header JSON bytes
-            var hdrHash = XxHash3.HashToUInt64(hdrJsonBytes);
+                // Compute xxh3-64 hash of the header JSON bytes
+                var hdrHash = XxHash3.HashToUInt64(hdrJsonBytes);
 
-            // Build framed payload:
-            //   [4B hdr_len LE][8B hdr_hash LE][hdr JSON][prompt segment][kv segment]
-            // payload_len = 4 + 8 + hdr_len + prompt_len + kv_len
-            var keyBytes = Encoding.UTF8.GetBytes(slotKey);
-            var traceBytes = Encoding.UTF8.GetBytes(traceId);
-            var totalPayloadLen = 4 + 8 + hdrJsonBytes.Length + promptBytes.Length + kvLen;
+                // Build framed payload:
+                //   [4B hdr_len LE][8B hdr_hash LE][hdr JSON][prompt segment][kv segment]
+                // payload_len = 4 + 8 + hdr_len + prompt_len + kv_len
+                var keyBytes = Encoding.UTF8.GetBytes(slotKey);
+                var traceBytes = Encoding.UTF8.GetBytes(traceId);
+                var totalPayloadLen = 4 + 8 + hdrJsonBytes.Length + promptBytes.Length + kvLen;
 
-            var header = Protocol.CreateRequestHeader(
-                OpCode.EngineDecode, (ushort)keyBytes.Length, (ulong)totalPayloadLen, (ushort)traceBytes.Length);
-            var headerBuf = new byte[Protocol.REQUEST_HEADER_SIZE];
-            Protocol.WriteRequest(headerBuf, header);
+                var header = Protocol.CreateRequestHeader(
+                    OpCode.EngineDecode, (ushort)keyBytes.Length, (ulong)totalPayloadLen, (ushort)traceBytes.Length);
+                var headerBuf = new byte[Protocol.REQUEST_HEADER_SIZE];
+                Protocol.WriteRequest(headerBuf, header);
 
-            await _stream!.WriteAsync(headerBuf, timeoutCts.Token);
-            if (keyBytes.Length > 0)
-                await _stream.WriteAsync(keyBytes, timeoutCts.Token);
-            if (traceBytes.Length > 0)
-                await _stream.WriteAsync(traceBytes, timeoutCts.Token);
+                await netStream.WriteAsync(headerBuf, timeoutCts.Token);
+                if (keyBytes.Length > 0)
+                    await netStream.WriteAsync(keyBytes, timeoutCts.Token);
+                if (traceBytes.Length > 0)
+                    await netStream.WriteAsync(traceBytes, timeoutCts.Token);
 
-            // Write [4B hdr_len LE]
-            var hdrLenBuf = new byte[4];
-            BinaryPrimitives.WriteUInt32LittleEndian(hdrLenBuf, (uint)hdrJsonBytes.Length);
-            await _stream.WriteAsync(hdrLenBuf, timeoutCts.Token);
+                // Write [4B hdr_len LE]
+                var hdrLenBuf = new byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(hdrLenBuf, (uint)hdrJsonBytes.Length);
+                await netStream.WriteAsync(hdrLenBuf, timeoutCts.Token);
 
-            // Write [8B hdr_hash LE]
-            var hdrHashBuf = new byte[8];
-            BinaryPrimitives.WriteUInt64LittleEndian(hdrHashBuf, hdrHash);
-            await _stream.WriteAsync(hdrHashBuf, timeoutCts.Token);
+                // Write [8B hdr_hash LE]
+                var hdrHashBuf = new byte[8];
+                BinaryPrimitives.WriteUInt64LittleEndian(hdrHashBuf, hdrHash);
+                await netStream.WriteAsync(hdrHashBuf, timeoutCts.Token);
 
-            // Write control header JSON
-            await _stream.WriteAsync(hdrJsonBytes, timeoutCts.Token);
+                // Write control header JSON
+                await netStream.WriteAsync(hdrJsonBytes, timeoutCts.Token);
 
-            // Write prompt segment
-            if (promptBytes.Length > 0)
-                await _stream.WriteAsync(promptBytes, timeoutCts.Token);
+                // Write prompt segment
+                if (promptBytes.Length > 0)
+                    await netStream.WriteAsync(promptBytes, timeoutCts.Token);
 
-            // Write KV segment
-            if (kvLen > 0)
-                await _stream.WriteAsync(kvBlob, timeoutCts.Token);
+                // Write KV segment
+                if (kvLen > 0)
+                    await netStream.WriteAsync(kvBlob, timeoutCts.Token);
 
-            await _stream.FlushAsync(timeoutCts.Token);
+                await netStream.FlushAsync(timeoutCts.Token);
 
-            // Read response
-            var respHeaderBuf = new byte[Protocol.RESPONSE_HEADER_SIZE];
-            await ReadExactAsync(_stream, respHeaderBuf, timeoutCts.Token);
-            var respHeader = Protocol.ReadResponse(respHeaderBuf);
+                // Read response
+                var respHeaderBuf = new byte[Protocol.RESPONSE_HEADER_SIZE];
+                await ReadExactAsync(netStream, respHeaderBuf, timeoutCts.Token);
+                var respHeader = Protocol.ReadResponse(respHeaderBuf);
 
-            var meta = respHeader.MetaLen > 0
-                ? await ReadMetaAsync(_stream, respHeader.MetaLen, timeoutCts.Token)
-                : null;
+                var meta = respHeader.MetaLen > 0
+                    ? await ReadMetaAsync(netStream, respHeader.MetaLen, timeoutCts.Token)
+                    : null;
 
-            if (respHeader.PayloadLen > 0)
-                await ReadPayloadAsync(_stream, (long)respHeader.PayloadLen, timeoutCts.Token);
+                if (respHeader.PayloadLen > 0)
+                    await ReadPayloadAsync(netStream, (long)respHeader.PayloadLen, timeoutCts.Token);
 
-            return MergedDecodeResponse.Parse(respHeader.Status, meta);
-        }
-        catch (OperationCanceledException)
-        {
-            DropConnection();
-            if (!ct.IsCancellationRequested)
+                return MergedDecodeResponse.Parse(respHeader.Status, meta);
+            }
+            catch (OperationCanceledException)
+            {
+                DropConnection();
+                if (ct.IsCancellationRequested)
+                    throw;
+                if (_disposed)
+                    throw new ObjectDisposedException(GetType().FullName);
                 throw NewTimeout(OpCode.EngineDecode);
-            throw;
-        }
-        catch (InvalidDataException)
-        {
-            // Framing error (e.g. response payload length out of range, #594) —
-            // connection desynced, drop before rethrow (see RequestAsync).
-            DropConnection();
-            throw;
-        }
-        catch (EndOfStreamException)
-        {
-            // Mid-response EOF — connection state untrustworthy, drop before rethrow.
-            DropConnection();
-            throw;
+            }
+            catch (Exception)
+            {
+                DropConnection();
+                throw;
+            }
+            finally
+            {
+                _sync.Release();
+            }
         }
         finally
         {
-            _sync.Release();
+            ReleaseSyncRef();
         }
     }
 
@@ -1119,155 +1190,162 @@ public class RpcClient : IAsyncDisposable
         string kvHash,
         string traceId, CancellationToken ct)
     {
-        using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeoutCts.CancelAfter(_requestTimeout);
+        if (!TryAcquireSyncRef())
+            throw new ObjectDisposedException(GetType().FullName);
 
-        await WaitForTurnAsync(OpCode.EngineDecode, timeoutCts.Token, ct);
         try
         {
-            await EnsureConnectedAsync(timeoutCts.Token);
+            using var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct, _disposeCts.Token);
+            timeoutCts.CancelAfter(_requestTimeout);
 
-            var promptBytes = messagesJson != null
-                ? Encoding.UTF8.GetBytes(messagesJson)
-                : Array.Empty<byte>();
-            var promptHash = XxHash3.HashToUInt64(promptBytes);
-            var promptHashStr = $"xxh3:{promptHash:x16}";
-
-            var kvLen = kvTotalSize;
-
-            var headerObj = new Dictionary<string, object>
+            await WaitForTurnAsync(OpCode.EngineDecode, timeoutCts.Token, ct, _requestTimeout);
+            try
             {
-                ["v"] = 3,
-                ["model"] = modelAlias ?? "",
-                ["kv_metadata"] = new Dictionary<string, object>
+                var netStream = await EnsureConnectedAsync(timeoutCts.Token);
+
+                var promptBytes = messagesJson != null
+                    ? Encoding.UTF8.GetBytes(messagesJson)
+                    : Array.Empty<byte>();
+                var promptHash = XxHash3.HashToUInt64(promptBytes);
+                var promptHashStr = $"xxh3:{promptHash:x16}";
+
+                var kvLen = kvTotalSize;
+
+                var headerObj = new Dictionary<string, object>
                 {
-                    ["n_past"] = nPast,
-                    ["tokenizer"] = kvTokenizer ?? "",
-                    ["model_name"] = kvModelName ?? "",
-                    ["model_quant"] = kvModelQuant ?? "",
-                    ["model_capabilities"] = kvModelCapabilities
-                },
-                ["model_metadata"] = new Dictionary<string, object>
-                {
-                    ["tokenizer"] = modelTokenizer ?? "",
-                    ["model_name"] = modelName ?? "",
-                    ["model_quant"] = modelQuant ?? "",
-                    ["model_capabilities"] = modelCapabilities
-                },
-                ["generation"] = new Dictionary<string, object>
-                {
-                    ["n_predict"] = nPredict,
-                    ["sampling"] = samplingJson != null
-                        ? JsonSerializer.Deserialize<object>(samplingJson)
-                        : new Dictionary<string, object>(),
-                    ["stop"] = Array.Empty<string>(),
-                    ["stream"] = stream,
-                    ["chat_syntax"] = "",
-                    ["oaicompat_model"] = modelAlias ?? ""
-                },
-                ["segments"] = new List<Dictionary<string, object>>
-                {
-                    new()
+                    ["v"] = 3,
+                    ["model"] = modelAlias ?? "",
+                    ["kv_metadata"] = new Dictionary<string, object>
                     {
-                        ["id"] = "prompt",
-                        ["offset"] = 0,
-                        ["len"] = promptBytes.Length,
-                        ["hash"] = promptHashStr
+                        ["n_past"] = nPast,
+                        ["tokenizer"] = kvTokenizer ?? "",
+                        ["model_name"] = kvModelName ?? "",
+                        ["model_quant"] = kvModelQuant ?? "",
+                        ["model_capabilities"] = kvModelCapabilities
                     },
-                    new()
+                    ["model_metadata"] = new Dictionary<string, object>
                     {
-                        ["id"] = "kv",
-                        ["offset"] = promptBytes.Length,
-                        ["len"] = kvLen,
-                        ["hash"] = kvHash // #470: PREFILL engine's whole-segment xxh3 ("xxh3:HEX") — verify live; "" skips
+                        ["tokenizer"] = modelTokenizer ?? "",
+                        ["model_name"] = modelName ?? "",
+                        ["model_quant"] = modelQuant ?? "",
+                        ["model_capabilities"] = modelCapabilities
+                    },
+                    ["generation"] = new Dictionary<string, object>
+                    {
+                        ["n_predict"] = nPredict,
+                        ["sampling"] = samplingJson != null
+                            ? JsonSerializer.Deserialize<object>(samplingJson)!
+                            : new Dictionary<string, object>(),
+                        ["stop"] = Array.Empty<string>(),
+                        ["stream"] = stream,
+                        ["chat_syntax"] = "",
+                        ["oaicompat_model"] = modelAlias ?? ""
+                    },
+                    ["segments"] = new List<Dictionary<string, object>>
+                    {
+                        new()
+                        {
+                            ["id"] = "prompt",
+                            ["offset"] = 0,
+                            ["len"] = promptBytes.Length,
+                            ["hash"] = promptHashStr
+                        },
+                        new()
+                        {
+                            ["id"] = "kv",
+                            ["offset"] = promptBytes.Length,
+                            ["len"] = kvLen,
+                            ["hash"] = kvHash // #470: PREFILL engine's whole-segment xxh3 ("xxh3:HEX") — verify live; "" skips
+                        }
                     }
+                };
+                var hdrJsonBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(headerObj));
+
+                if (hdrJsonBytes.Length > 32768)
+                    throw new InvalidOperationException(
+                        $"Merged DECODE control header exceeds 32 KiB ({hdrJsonBytes.Length} bytes)");
+                if (hdrJsonBytes.Length == 0)
+                    throw new InvalidOperationException("Merged DECODE control header is empty");
+
+                var hdrHash = XxHash3.HashToUInt64(hdrJsonBytes);
+
+                var keyBytes = Encoding.UTF8.GetBytes(slotKey);
+                var traceBytes = Encoding.UTF8.GetBytes(traceId);
+                var totalPayloadLen = 4 + 8 + hdrJsonBytes.Length + promptBytes.Length + kvLen;
+
+                var header = Protocol.CreateRequestHeader(
+                    OpCode.EngineDecode, (ushort)keyBytes.Length, (ulong)totalPayloadLen, (ushort)traceBytes.Length);
+                var headerBuf = new byte[Protocol.REQUEST_HEADER_SIZE];
+                Protocol.WriteRequest(headerBuf, header);
+
+                await netStream.WriteAsync(headerBuf, timeoutCts.Token);
+                if (keyBytes.Length > 0)
+                    await netStream.WriteAsync(keyBytes, timeoutCts.Token);
+                if (traceBytes.Length > 0)
+                    await netStream.WriteAsync(traceBytes, timeoutCts.Token);
+
+                var hdrLenBuf = new byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(hdrLenBuf, (uint)hdrJsonBytes.Length);
+                await netStream.WriteAsync(hdrLenBuf, timeoutCts.Token);
+
+                var hdrHashBuf = new byte[8];
+                BinaryPrimitives.WriteUInt64LittleEndian(hdrHashBuf, hdrHash);
+                await netStream.WriteAsync(hdrHashBuf, timeoutCts.Token);
+
+                await netStream.WriteAsync(hdrJsonBytes, timeoutCts.Token);
+
+                if (promptBytes.Length > 0)
+                    await netStream.WriteAsync(promptBytes, timeoutCts.Token);
+
+                // Stream the KV segment chunk-by-chunk (backpressure propagates
+                // to the Store read).
+                var expectedBytes = 0L;
+                await foreach (var chunk in kvChunks.WithCancellation(timeoutCts.Token))
+                {
+                    await netStream.WriteAsync(chunk, timeoutCts.Token);
+                    expectedBytes += chunk.Length;
                 }
-            };
-            var hdrJsonBytes = Encoding.UTF8.GetBytes(JsonSerializer.Serialize(headerObj));
+                if (expectedBytes != kvLen)
+                    throw new InvalidDataException(
+                        $"Merged DECODE KV stream short: expected {kvLen} bytes, got {expectedBytes}");
 
-            if (hdrJsonBytes.Length > 32768)
-                throw new InvalidOperationException(
-                    $"Merged DECODE control header exceeds 32 KiB ({hdrJsonBytes.Length} bytes)");
-            if (hdrJsonBytes.Length == 0)
-                throw new InvalidOperationException("Merged DECODE control header is empty");
+                await netStream.FlushAsync(timeoutCts.Token);
 
-            var hdrHash = XxHash3.HashToUInt64(hdrJsonBytes);
+                var respHeaderBuf = new byte[Protocol.RESPONSE_HEADER_SIZE];
+                await ReadExactAsync(netStream, respHeaderBuf, timeoutCts.Token);
+                var respHeader = Protocol.ReadResponse(respHeaderBuf);
 
-            var keyBytes = Encoding.UTF8.GetBytes(slotKey);
-            var traceBytes = Encoding.UTF8.GetBytes(traceId);
-            var totalPayloadLen = 4 + 8 + hdrJsonBytes.Length + promptBytes.Length + kvLen;
+                var meta = respHeader.MetaLen > 0
+                    ? await ReadMetaAsync(netStream, respHeader.MetaLen, timeoutCts.Token)
+                    : null;
 
-            var header = Protocol.CreateRequestHeader(
-                OpCode.EngineDecode, (ushort)keyBytes.Length, (ulong)totalPayloadLen, (ushort)traceBytes.Length);
-            var headerBuf = new byte[Protocol.REQUEST_HEADER_SIZE];
-            Protocol.WriteRequest(headerBuf, header);
+                if (respHeader.PayloadLen > 0)
+                    await ReadPayloadAsync(netStream, (long)respHeader.PayloadLen, timeoutCts.Token);
 
-            await _stream!.WriteAsync(headerBuf, timeoutCts.Token);
-            if (keyBytes.Length > 0)
-                await _stream.WriteAsync(keyBytes, timeoutCts.Token);
-            if (traceBytes.Length > 0)
-                await _stream.WriteAsync(traceBytes, timeoutCts.Token);
-
-            var hdrLenBuf = new byte[4];
-            BinaryPrimitives.WriteUInt32LittleEndian(hdrLenBuf, (uint)hdrJsonBytes.Length);
-            await _stream.WriteAsync(hdrLenBuf, timeoutCts.Token);
-
-            var hdrHashBuf = new byte[8];
-            BinaryPrimitives.WriteUInt64LittleEndian(hdrHashBuf, hdrHash);
-            await _stream.WriteAsync(hdrHashBuf, timeoutCts.Token);
-
-            await _stream.WriteAsync(hdrJsonBytes, timeoutCts.Token);
-
-            if (promptBytes.Length > 0)
-                await _stream.WriteAsync(promptBytes, timeoutCts.Token);
-
-            // Stream the KV segment chunk-by-chunk (backpressure propagates
-            // to the Store read).
-            var expectedBytes = 0L;
-            await foreach (var chunk in kvChunks.WithCancellation(timeoutCts.Token))
-            {
-                await _stream.WriteAsync(chunk, timeoutCts.Token);
-                expectedBytes += chunk.Length;
+                return MergedDecodeResponse.Parse(respHeader.Status, meta);
             }
-            if (expectedBytes != kvLen)
-                throw new InvalidDataException(
-                    $"Merged DECODE KV stream short: expected {kvLen} bytes, got {expectedBytes}");
-
-            await _stream.FlushAsync(timeoutCts.Token);
-
-            var respHeaderBuf = new byte[Protocol.RESPONSE_HEADER_SIZE];
-            await ReadExactAsync(_stream, respHeaderBuf, timeoutCts.Token);
-            var respHeader = Protocol.ReadResponse(respHeaderBuf);
-
-            var meta = respHeader.MetaLen > 0
-                ? await ReadMetaAsync(_stream, respHeader.MetaLen, timeoutCts.Token)
-                : null;
-
-            if (respHeader.PayloadLen > 0)
-                await ReadPayloadAsync(_stream, (long)respHeader.PayloadLen, timeoutCts.Token);
-
-            return MergedDecodeResponse.Parse(respHeader.Status, meta);
-        }
-        catch (OperationCanceledException)
-        {
-            DropConnection();
-            if (!ct.IsCancellationRequested)
+            catch (OperationCanceledException)
+            {
+                DropConnection();
+                if (ct.IsCancellationRequested)
+                    throw;
+                if (_disposed)
+                    throw new ObjectDisposedException(GetType().FullName);
                 throw NewTimeout(OpCode.EngineDecode);
-            throw;
-        }
-        catch (InvalidDataException)
-        {
-            DropConnection();
-            throw;
-        }
-        catch (EndOfStreamException)
-        {
-            DropConnection();
-            throw;
+            }
+            catch (Exception)
+            {
+                DropConnection();
+                throw;
+            }
+            finally
+            {
+                _sync.Release();
+            }
         }
         finally
         {
-            _sync.Release();
+            ReleaseSyncRef();
         }
     }
 
@@ -1325,19 +1403,39 @@ public class RpcClient : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        NetworkStream? oldStream;
+        TcpClient? oldClient;
+        Socket? oldSocket;
         lock (_connectLock)
         {
             if (_disposed) return;
             _disposed = true;
+            oldStream = _stream;
+            oldClient = _client;
+            oldSocket = _udsSocket;
+            _stream = null;
+            _client = null;
+            _udsSocket = null;
         }
 
-        _sync.Dispose();
+        try
+        {
+            await _disposeCts.CancelAsync();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
 
-        if (_stream is not null)
-            await _stream.DisposeAsync();
+        if (oldStream is not null)
+            await oldStream.DisposeAsync();
+        oldClient?.Dispose();
+        if (oldStream is null)
+            oldSocket?.Dispose();
 
-        _client?.Dispose();
-        _udsSocket?.Dispose();
+        // Release the client's own reference to _sync/_disposeCts; if any caller is
+        // still in flight, the last caller's finally block will dispose them after
+        // _sync.Release() so active callers never hit ObjectDisposedException.
+        ReleaseSyncRef();
     }
 }
 

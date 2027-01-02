@@ -9,6 +9,7 @@ public sealed class AsyncEnumerableStream : Stream
     private IAsyncEnumerator<byte[]>? _enumerator;
     private byte[]? _current;
     private int _position;
+    private int _disposed;
 
     public AsyncEnumerableStream(IAsyncEnumerable<byte[]> source, CancellationToken ct)
     {
@@ -33,10 +34,39 @@ public sealed class AsyncEnumerableStream : Stream
 
     public override async Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
     {
+        ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+
+        using var linkedCts = cancellationToken.CanBeCanceled && cancellationToken != _ct
+            ? CancellationTokenSource.CreateLinkedTokenSource(_ct, cancellationToken)
+            : null;
+        var effectiveCt = linkedCts?.Token ?? _ct;
+        effectiveCt.ThrowIfCancellationRequested();
+
+        if (count == 0)
+            return 0;
+
         _enumerator ??= _source.GetAsyncEnumerator(_ct);
 
-        while ((_current is null || _position >= _current.Length) && await _enumerator.MoveNextAsync())
+        while (_current is null || _position >= _current.Length)
         {
+            var moveNext = _enumerator.MoveNextAsync();
+            bool hasNext;
+            if (moveNext.IsCompleted)
+            {
+                hasNext = moveNext.GetAwaiter().GetResult();
+            }
+            else if (cancellationToken.CanBeCanceled && cancellationToken != _ct)
+            {
+                hasNext = await moveNext.AsTask().WaitAsync(effectiveCt);
+            }
+            else
+            {
+                hasNext = await moveNext;
+            }
+
+            if (!hasNext)
+                break;
+
             _current = _enumerator.Current;
             _position = 0;
         }
@@ -58,15 +88,24 @@ public sealed class AsyncEnumerableStream : Stream
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing && _enumerator is not null)
-            _ = _enumerator.DisposeAsync().AsTask();
+        if (disposing && Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            var enumerator = Interlocked.Exchange(ref _enumerator, null);
+            if (enumerator is not null)
+                enumerator.DisposeAsync().AsTask().GetAwaiter().GetResult();
+        }
         base.Dispose(disposing);
     }
 
     public override async ValueTask DisposeAsync()
     {
-        if (_enumerator is not null)
-            await _enumerator.DisposeAsync();
+        if (Interlocked.Exchange(ref _disposed, 1) == 0)
+        {
+            var enumerator = Interlocked.Exchange(ref _enumerator, null);
+            if (enumerator is not null)
+                await enumerator.DisposeAsync().ConfigureAwait(false);
+        }
         base.Dispose(disposing: false);
+        GC.SuppressFinalize(this);
     }
 }
