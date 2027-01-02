@@ -214,13 +214,23 @@ jobs:
         run: |
           dotnet test src/core/Tests.Shared/ -c Release --no-build --nologo -v normal \
             --settings src/Hydra.runsettings \
+            --blame-hang-timeout 30s --blame-crash \
             --logger "trx;LogFileName=shared.trx" \
+            --results-directory TestResults/
+
+      - name: Unit tests — Head
+        run: |
+          dotnet test src/core/Tests.Head/ -c Release --no-build --nologo -v normal \
+            --settings src/Hydra.runsettings \
+            --blame-hang-timeout 30s --blame-crash \
+            --logger "trx;LogFileName=head.trx" \
             --results-directory TestResults/
 
       - name: Unit tests — Core (fast)
         run: |
           dotnet test src/core/Tests.Core/ -c Release --no-build --nologo -v normal \
             --settings src/Hydra.runsettings \
+            --blame-hang-timeout 30s --blame-crash \
             --filter "FullyQualifiedName!~Integration" \
             --logger "trx;LogFileName=core-fast.trx" \
             --results-directory TestResults/
@@ -229,9 +239,44 @@ jobs:
         run: |
           dotnet test src/core/Tests.Core/ -c Release --no-build --nologo -v normal \
             --settings src/Hydra.runsettings \
+            --blame-hang-timeout 30s --blame-crash \
             --filter "FullyQualifiedName~Integration" \
             --logger "trx;LogFileName=core-integration.trx" \
             --results-directory TestResults/
+
+      - name: Concurrency stress pass (5x)
+        run: |
+          set -euo pipefail
+          for i in 1 2 3 4 5; do
+            echo "=== Concurrency stress iteration $i/5 ==="
+            dotnet test src/core/Tests.Shared/ -c Release --no-build --nologo -v minimal \
+              --settings src/Hydra.runsettings \
+              --blame-hang-timeout 30s --blame-crash \
+              --filter "Category=Concurrency" \
+              --results-directory TestResults/stress-shared-$i/
+            dotnet test src/core/Tests.Head/ -c Release --no-build --nologo -v minimal \
+              --settings src/Hydra.runsettings \
+              --blame-hang-timeout 30s --blame-crash \
+              --filter "Category=Concurrency" \
+              --results-directory TestResults/stress-head-$i/
+            dotnet test src/core/Tests.Core/ -c Release --no-build --nologo -v minimal \
+              --settings src/Hydra.runsettings \
+              --blame-hang-timeout 30s --blame-crash \
+              --filter "Category=Concurrency" \
+              --results-directory TestResults/stress-core-$i/
+          done
+
+      - name: Upload blame dumps on failure
+        uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: blame-dumps-${{ github.run_number }}
+          path: |
+            TestResults/**/*Sequence*.xml
+            TestResults/**/*.dmp
+            TestResults/**/*hangdump*
+          if-no-files-found: ignore
+          retention-days: 14
 
       - name: Restore & build (Go head)
         run: |

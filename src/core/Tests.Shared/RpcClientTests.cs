@@ -462,4 +462,107 @@ public class RpcClientTests : IAsyncLifetime
         Assert.Equal(payload, received.ToArray());
         Assert.True(received.Count > 4, "expected multiple chunks for a >3 MB payload");
     }
+
+    [Fact]
+    [Trait("Category", "Concurrency")]
+    public async Task ConcurrentRequests_AcrossServerRestart_ReconnectWithoutDeadlock()
+    {
+        // S2: Multiple concurrent callers sharing one RpcClient while the peer restarts
+        // on the same port must serialize cleanly, reconnect, and complete without deadlock.
+        Assert.NotNull(_server);
+        var port = _server.Port;
+
+        await using var client = new RpcClient("127.0.0.1", port, TimeSpan.FromSeconds(10));
+        await client.ConnectAsync(CancellationToken.None);
+
+        var warmup = await client.RequestAsync(OpCode.Stat, "warm", ReadOnlyMemory<byte>.Empty, "t0", CancellationToken.None);
+        Assert.Equal((byte)StatusCode.Ok, warmup.Status);
+
+        await _server.DisposeAsync();
+        _server = null;
+
+        await using var server2 = new TestRpcServer(port);
+        _ = server2.RunAsync(CancellationToken.None);
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while (!server2.IsRunning && DateTime.UtcNow < deadline)
+            await Task.Delay(10);
+
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var tasks = Enumerable.Range(0, 8).Select(i =>
+            client.RequestAsync(OpCode.Put, $"c-{i}", new byte[] { (byte)i }, $"t-{i}", cts.Token));
+        var results = await Task.WhenAll(tasks);
+
+        Assert.All(results, r => Assert.Equal((byte)StatusCode.Ok, r.Status));
+    }
+
+    [Fact]
+    [Trait("Category", "Concurrency")]
+    public async Task MidStreamCancel_DropsDesyncedSocket_AndNextRequestRecovers()
+    {
+        // S2: Cancelling RequestStreamAsync mid-stream must drop the desynced socket
+        // and release _sync so the next request succeeds on a fresh connection.
+        Assert.NotNull(_server);
+        var server = _server!;
+        server.OnHandle = async (op, key, traceId, payloadLen, reader, writer, ct) =>
+        {
+            await RpcServer.WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, 0, 1024 * 1024, ct);
+            var chunk = new byte[1024];
+            await RpcServer.WritePayloadAsync(writer, chunk, ct);
+            await Task.Delay(TimeSpan.FromSeconds(10), ct);
+        };
+
+        await using var client = new RpcClient("127.0.0.1", server.Port, TimeSpan.FromSeconds(10));
+        await client.ConnectAsync(CancellationToken.None);
+
+        using var cancelCts = new CancellationTokenSource();
+        var gotChunk = false;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
+        {
+            await foreach (var chunk in client.RequestStreamAsync(
+                OpCode.Get, "cancel-mid", ReadOnlyMemory<byte>.Empty, "trace-cm", cancelCts.Token))
+            {
+                gotChunk = true;
+                await cancelCts.CancelAsync();
+            }
+        });
+        Assert.True(gotChunk);
+
+        // Restore default echo handler and verify the client recovers on a fresh socket.
+        server.OnHandle = null;
+        var before = server.ConnectionCount;
+        var recovered = await client.RequestAsync(
+            OpCode.Put, "after-cancel", new byte[] { 7, 8 }, "trace-rec", CancellationToken.None);
+        Assert.Equal((byte)StatusCode.Ok, recovered.Status);
+        Assert.Equal(new byte[] { 7, 8 }, recovered.Payload);
+        await WaitForFreshConnectionAsync(server, before, CancellationToken.None);
+    }
+
+    [Fact]
+    [Trait("Category", "Concurrency")]
+    public async Task ConcurrentDispose_WithInFlightRequest_TerminatesPromptly()
+    {
+        // S2: Calling DisposeAsync while a request is blocked on I/O must unblock
+        // the caller promptly without hanging.
+        Assert.NotNull(_server);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        _server!.OnHandle = async (op, key, traceId, payloadLen, reader, writer, ct) =>
+        {
+            entered.TrySetResult();
+            await Task.Delay(TimeSpan.FromSeconds(10), ct);
+        };
+
+        var client = new RpcClient("127.0.0.1", _server.Port, TimeSpan.FromSeconds(10));
+        await client.ConnectAsync(CancellationToken.None);
+
+        var inflight = Task.Run(() =>
+            client.RequestAsync(OpCode.Stat, "slow", ReadOnlyMemory<byte>.Empty, "trace-disp", CancellationToken.None));
+
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        await client.DisposeAsync();
+
+        var ex = await Assert.ThrowsAnyAsync<Exception>(() => inflight.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.True(
+            ex is ObjectDisposedException or IOException or SocketException or OperationCanceledException or NullReferenceException,
+            $"Unexpected exception type: {ex.GetType().Name}: {ex.Message}");
+    }
 }

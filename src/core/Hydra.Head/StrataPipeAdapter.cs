@@ -287,9 +287,9 @@ public sealed class StrataPipeAdapter : IEngineAdapter
         finally
         {
             _healthy = false;
-            _stdin?.Dispose();
-            _stdout?.Dispose();
-            _process?.Dispose();
+            try { _stdin?.Dispose(); } catch (IOException) { } catch (ObjectDisposedException) { }
+            try { _stdout?.Dispose(); } catch (IOException) { } catch (ObjectDisposedException) { }
+            try { _process?.Dispose(); } catch (ObjectDisposedException) { }
             _stdin = null; _stdout = null; _process = null; _stderrDrain = null;
         }
     }

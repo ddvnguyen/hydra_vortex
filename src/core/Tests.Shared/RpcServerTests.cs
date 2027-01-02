@@ -183,4 +183,47 @@ public class RpcServerTests : IAsyncLifetime
 
         Assert.NotNull(ex);
     }
+
+    [Fact]
+    [Trait("Category", "Concurrency")]
+    public async Task DisposeAsync_UnderConnectionChurn_CompletesCleanly()
+    {
+        // S1: Rapid connect/request/disconnect churn while RpcServer.DisposeAsync runs
+        // must not throw InvalidOperationException (collection modified) or hang.
+        for (int round = 0; round < 3; round++)
+        {
+            var churnServer = new TestRpcServer(0);
+            _ = churnServer.RunAsync(CancellationToken.None);
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!churnServer.IsRunning && DateTime.UtcNow < deadline)
+                await Task.Delay(5);
+            Assert.True(churnServer.IsRunning);
+
+            using var stopChurn = new CancellationTokenSource();
+            var workers = Enumerable.Range(0, 12).Select(id => Task.Run(async () =>
+            {
+                while (!stopChurn.IsCancellationRequested)
+                {
+                    try
+                    {
+                        await using var c = new RpcClient("127.0.0.1", churnServer.Port, TimeSpan.FromSeconds(2));
+                        await c.ConnectAsync(stopChurn.Token);
+                        await c.RequestAsync(OpCode.Stat, $"k-{id}", ReadOnlyMemory<byte>.Empty, "t", stopChurn.Token);
+                    }
+                    catch
+                    {
+                        // Expected once the server stops accepting or closes sockets.
+                    }
+                }
+            })).ToArray();
+
+            await Task.Delay(60);
+
+            // Dispose while connections are actively being added and cleaned.
+            await churnServer.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(10));
+
+            await stopChurn.CancelAsync();
+            await Task.WhenAll(workers).WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
 }

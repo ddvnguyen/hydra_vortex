@@ -13,6 +13,21 @@ on:
         required: false
         default: ""
         type: string
+      v2-gate:
+        description: "Enable HYDRA_V2_GATE=1 to run V2DualHeadGateTests and capture soak report"
+        required: false
+        default: false
+        type: boolean
+      v2-gate-models:
+        description: "Optional comma-separated models for V2DualHeadGateTests"
+        required: false
+        default: ""
+        type: string
+      v2-gate-fault-mode:
+        description: "Fault-injection mode for V2DualHeadGateTests (none | cancel)"
+        required: false
+        default: "none"
+        type: string
   workflow_dispatch:
     inputs:
       filter:
@@ -20,6 +35,24 @@ on:
         required: false
         default: ""
         type: string
+      v2-gate:
+        description: "Enable HYDRA_V2_GATE=1 to run V2DualHeadGateTests and capture soak report"
+        required: false
+        default: false
+        type: boolean
+      v2-gate-models:
+        description: "Optional comma-separated models for V2DualHeadGateTests"
+        required: false
+        default: ""
+        type: string
+      v2-gate-fault-mode:
+        description: "Fault-injection mode for V2DualHeadGateTests (none | cancel)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - cancel
 
 permissions:
   contents: read
@@ -69,6 +102,10 @@ jobs:
           P100_AGENT_PORT: "9602"
           STORE_HOST: "127.0.0.1"
           STORE_PORT: "9500"
+          HYDRA_V2_GATE: ${{ inputs.v2-gate && '1' || '0' }}
+          HYDRA_V2_GATE_REPORT: TestResults/v2-gate-report.json
+          HYDRA_V2_GATE_MODELS: ${{ inputs.v2-gate-models }}
+          HYDRA_V2_GATE_FAULT_MODE: ${{ inputs.v2-gate-fault-mode }}
 
       - name: Run engine-parity tests (Tier 3)
         run: |
@@ -104,5 +141,7 @@ jobs:
         if: always()
         with:
           name: system-results-${{ github.run_number }}
-          path: TestResults/*.trx
+          path: |
+            TestResults/*.trx
+            TestResults/*.json
           retention-days: 30

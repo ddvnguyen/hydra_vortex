@@ -27,11 +27,20 @@ public sealed class V2DualHeadGateTests
         int.TryParse(Environment.GetEnvironmentVariable("HYDRA_V2_GATE_SECONDS"), out var s) ? s : 60;
     private static readonly int Workers =
         int.TryParse(Environment.GetEnvironmentVariable("HYDRA_V2_GATE_WORKERS"), out var w) ? w : 8;
+    private static readonly string[] Models =
+        (Environment.GetEnvironmentVariable("HYDRA_V2_GATE_MODELS") ?? "")
+            .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+    private static readonly string FaultMode =
+        (Environment.GetEnvironmentVariable("HYDRA_V2_GATE_FAULT_MODE") ?? "none").Trim().ToLowerInvariant();
+    private static readonly double InjectCancelRate =
+        double.TryParse(Environment.GetEnvironmentVariable("HYDRA_V2_GATE_INJECT_CANCEL_RATE"), out var r)
+            ? Math.Clamp(r, 0.0, 1.0)
+            : (FaultMode == "cancel" ? 0.1 : 0.0);
 
     private sealed record Sample(
         string Conversation, int Turn, string Head, int Slot, double StartMs, double TtftMs, double EndMs,
         int PromptTokens, int CachedTokens, int CompletionTokens, int PreviousPromptTokens,
-        string Route, bool? Recalled, bool ForeignCode);
+        string Route, bool? Recalled, bool ForeignCode, string Model = "");
 
     [SkippableFact(Timeout = 1_800_000)]
     public async Task DualHeadSoak_ConcurrentRouting_WithEngineReportedPrefixHits()
@@ -42,13 +51,15 @@ public sealed class V2DualHeadGateTests
         var samples = new ConcurrentBag<Sample>();
         var errors = new ConcurrentBag<string>();
         var codes = new ConcurrentDictionary<string, string>();
+        var injectedCancels = 0;
 
         await Task.WhenAll(Enumerable.Range(0, Workers).Select(async worker =>
         {
             for (var round = 0; clock.Elapsed.TotalSeconds < Seconds; round++)
             {
                 var id = $"w{worker}r{round}";
-                try { await RunConversationAsync(id, codes, clock, samples); }
+                var model = Models.Length > 0 ? Models[(worker + round) % Models.Length] : "";
+                try { await RunConversationAsync(id, model, codes, clock, samples, () => Interlocked.Increment(ref injectedCancels)); }
                 catch (Exception ex)
                 {
                     errors.Add($"{id}: {ex.GetType().Name}: {ex.Message}");
@@ -81,6 +92,9 @@ public sealed class V2DualHeadGateTests
         {
             seconds = clock.Elapsed.TotalSeconds,
             workers = Workers,
+            models = Models,
+            fault_mode = FaultMode,
+            injected_cancels = injectedCancels,
             requests = all.Length,
             errors = errors.ToArray(),
             both_heads_busy_ms = BothBusyMs(all),
@@ -113,8 +127,8 @@ public sealed class V2DualHeadGateTests
     /// <summary>The engine reused at least half of the previous turn's prompt.</summary>
     private static bool IsKvHit(Sample x) => x.CachedTokens * 2 >= x.PreviousPromptTokens;
 
-    private static async Task RunConversationAsync(string id, ConcurrentDictionary<string, string> codes,
-        Stopwatch clock, ConcurrentBag<Sample> samples)
+    private static async Task RunConversationAsync(string id, string model, ConcurrentDictionary<string, string> codes,
+        Stopwatch clock, ConcurrentBag<Sample> samples, Action onInjectedCancel)
     {
         var code = "VX" + Random.Shared.Next(100_000, 999_999);
         codes[id] = code;
@@ -127,15 +141,21 @@ public sealed class V2DualHeadGateTests
         for (var turn = 1; turn <= Turns; turn++)
         {
             var last = turn == Turns;
+            var injectCancel = InjectCancelRate > 0 && !last && Random.Shared.NextDouble() < InjectCancelRate;
             messages.Add(new { role = "user", content = last
                 ? "What is the vault code from the start of this session? Reply with the code only."
                 : $"Summarise background note {turn} in one sentence." });
+            var body = new Dictionary<string, object>
+            {
+                ["messages"] = messages,
+                ["stream"] = true,
+                ["temperature"] = 0,
+                ["max_tokens"] = last ? 160 : 48,
+            };
+            if (!string.IsNullOrEmpty(model)) body["model"] = model;
             using var request = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/v1/chat/completions")
             {
-                Content = JsonContent.Create(new
-                {
-                    messages, stream = true, temperature = 0, max_tokens = last ? 160 : 48,
-                }),
+                Content = JsonContent.Create(body),
             };
             using var cts = new CancellationTokenSource(TimeSpan.FromMinutes(4));
             var start = clock.Elapsed.TotalMilliseconds;
@@ -148,19 +168,32 @@ public sealed class V2DualHeadGateTests
             JsonElement? final = null;
             var done = false;
             using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cts.Token));
-            while (await reader.ReadLineAsync(cts.Token) is { } line)
+            try
             {
-                if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
-                if (line == "data: [DONE]") { done = true; break; }
-                var chunk = JsonSerializer.Deserialize<JsonElement>(line[6..]);
-                if (chunk.TryGetProperty("error", out var error)) throw new InvalidOperationException(error.ToString());
-                if (chunk.GetProperty("choices")[0].GetProperty("delta").TryGetProperty("content", out var content)
-                    && content.GetString() is { Length: > 0 } piece)
+                while (await reader.ReadLineAsync(cts.Token) is { } line)
                 {
-                    ttft ??= clock.Elapsed.TotalMilliseconds - start;
-                    text.Append(piece);
+                    if (!line.StartsWith("data: ", StringComparison.Ordinal)) continue;
+                    if (line == "data: [DONE]") { done = true; break; }
+                    var chunk = JsonSerializer.Deserialize<JsonElement>(line[6..]);
+                    if (chunk.TryGetProperty("error", out var error)) throw new InvalidOperationException(error.ToString());
+                    if (chunk.GetProperty("choices")[0].GetProperty("delta").TryGetProperty("content", out var content)
+                        && content.GetString() is { Length: > 0 } piece)
+                    {
+                        ttft ??= clock.Elapsed.TotalMilliseconds - start;
+                        text.Append(piece);
+                        if (injectCancel)
+                        {
+                            onInjectedCancel();
+                            await cts.CancelAsync();
+                            return;
+                        }
+                    }
+                    if (chunk.TryGetProperty("usage", out _)) final = chunk;
                 }
-                if (chunk.TryGetProperty("usage", out _)) final = chunk;
+            }
+            catch (OperationCanceledException) when (injectCancel)
+            {
+                return;
             }
             if (!done || final is null || ttft is null) throw new InvalidOperationException($"turn {turn}: stream ended early");
 
@@ -173,7 +206,8 @@ public sealed class V2DualHeadGateTests
                 usage.GetProperty("completion_tokens").GetInt32(), previousPrompt,
                 final.Value.GetProperty("route_reason").GetString()!,
                 last ? answer.Contains(code) : null,
-                codes.Any(c => c.Key != id && c.Value != code && answer.Contains(c.Value))));
+                codes.Any(c => c.Key != id && c.Value != code && answer.Contains(c.Value)),
+                model));
             previousPrompt = prompt;
             messages.Add(new { role = "assistant", content = answer });
         }
