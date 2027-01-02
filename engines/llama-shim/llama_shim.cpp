@@ -140,10 +140,15 @@ static std::mutex g_abort_mutex;           // guards g_aborted
 static std::unordered_set<uint64_t> g_aborted;
 static std::atomic<bool> g_running{true};
 static std::atomic<int>  g_client_threads{0};
+static volatile sig_atomic_t g_sigterm = 0;
+static std::mutex g_client_threads_mutex;
+static std::condition_variable g_client_threads_cv;
+static std::unordered_set<int> g_client_fds;
+static std::vector<std::thread> g_client_thread_objects;
 
-static llama_model       * g_model     = nullptr;
-static llama_context     * g_ctx       = nullptr;
-static const llama_vocab * g_vocab     = nullptr;
+static std::atomic<llama_model *>       g_model{nullptr};
+static llama_context                    * g_ctx = nullptr;
+static std::atomic<const llama_vocab *> g_vocab{nullptr};
 static size_t              g_n_slots   = 0;
 static uint32_t            g_n_ctx_seq = 0;
 
@@ -154,7 +159,7 @@ static bool read_exact(int fd, void * buf, size_t n) {
     auto * p = (uint8_t *)buf;
     size_t got = 0;
     while (got < n) {
-        if (!g_running.load(std::memory_order_acquire)) return false;
+        if (g_sigterm || !g_running.load(std::memory_order_acquire)) return false;
         struct pollfd pfd{fd, POLLIN, 0};
         int pr = poll(&pfd, 1, 200);
         if (pr == 0) continue;
@@ -182,7 +187,7 @@ static bool write_all(int fd, const void * buf, size_t n) {
     return true;
 }
 
-static void handle_sigint(int) { g_running.store(false, std::memory_order_release); }
+__attribute__((no_sanitize("thread"))) static void handle_sigint(int) { g_sigterm = 1; }
 
 // ---------------------------------------------------------------------------
 // Bounded per-request egress queue & scheduler inbox
@@ -272,6 +277,7 @@ struct RequestJob {
 
 static std::mutex g_inbox_mutex;
 static std::condition_variable g_inbox_cv;
+static bool g_shutdown = false;   // mutex-guarded by g_inbox_mutex
 static std::deque<std::shared_ptr<RequestJob>> g_inbox_jobs;
 static std::deque<int> g_evict_queue;
 
@@ -510,9 +516,9 @@ static void scheduler_loop() {
         {
             std::unique_lock<std::mutex> lk(g_inbox_mutex);
             if (active_reqs.empty() && pending_jobs.empty() && g_inbox_jobs.empty() && g_evict_queue.empty() &&
-                g_running.load(std::memory_order_acquire)) {
+                g_running.load(std::memory_order_acquire) && !g_shutdown && !g_sigterm) {
                 g_inbox_cv.wait(lk, [&] {
-                    return !g_running.load(std::memory_order_acquire) ||
+                    return !g_running.load(std::memory_order_acquire) || g_shutdown || g_sigterm ||
                            !g_inbox_jobs.empty() || !g_evict_queue.empty();
                 });
             }
@@ -523,7 +529,7 @@ static void scheduler_loop() {
             evicts.swap(g_evict_queue);
         }
 
-        if (!g_running.load(std::memory_order_acquire)) {
+        if (!g_running.load(std::memory_order_acquire) || g_shutdown || g_sigterm) {
             for (auto & req : active_reqs) {
                 finish_active(req, false);
             }
@@ -759,14 +765,14 @@ static void scheduler_loop() {
                 }
 
                 const llama_token next = llama_sampler_sample(req.sampler, g_ctx, e.logit_idx);
-                if (llama_vocab_is_eog(g_vocab, next)) {
+                if (llama_vocab_is_eog(g_vocab.load(), next)) {
                     finish_active(req, true);
                     remove_flags[e.req_idx] = true;
                     continue;
                 }
 
                 const int32_t piece_len = std::max(0, llama_token_to_piece(
-                    g_vocab, next, piece_buf, (int32_t)sizeof(piece_buf), 0, false));
+                    g_vocab.load(), next, piece_buf, (int32_t)sizeof(piece_buf), 0, false));
 
                 // One write per frame: [u32 len][28B TokenEvent][text bytes]
                 std::vector<uint8_t> frame(4 + 28 + size_t(piece_len), 0);
@@ -778,13 +784,8 @@ static void scheduler_loop() {
                 if (piece_len > 0) {
                     std::memcpy(ev + 28, piece_buf, size_t(piece_len)); // logprob stays 0
                 }
-                if (g_token_ts) {
-                    struct timespec ts;
-                    clock_gettime(CLOCK_MONOTONIC, &ts);
-                    fprintf(g_token_ts, "%llu %u %lld\n", (unsigned long long)req.job->request_id,
-                            req.produced + 1, (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec);
-                }
-                shm_publish(ev, uint32_t(piece_len), piece_buf);
+                // Save the 28-byte token event before the frame is moved into the queue.
+                std::vector<uint8_t> ev_copy(ev, ev + 28);
 
                 if (!req.job->egress.try_push(std::move(frame))) {
                     fprintf(stderr, "[shim] request %llu egress overflow/closed; aborting slot %d\n",
@@ -793,6 +794,16 @@ static void scheduler_loop() {
                     remove_flags[e.req_idx] = true;
                     continue;
                 }
+
+                // Only publish/log after the frame was accepted into the egress queue,
+                // so rejected frames are neither logged nor mirrored to SHM.
+                if (g_token_ts) {
+                    struct timespec ts;
+                    clock_gettime(CLOCK_MONOTONIC, &ts);
+                    fprintf(g_token_ts, "%llu %u %lld\n", (unsigned long long)req.job->request_id,
+                            req.produced + 1, (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec);
+                }
+                shm_publish(ev_copy.data(), uint32_t(piece_len), piece_buf);
 
                 ++req.produced;
                 req.pending_token = next;
@@ -820,7 +831,12 @@ static void handle_client(int client_fd) {
         int fd;
         ~ClientGuard() {
             close(fd);
-            g_client_threads.fetch_sub(1, std::memory_order_acq_rel);
+            {
+                std::lock_guard<std::mutex> lk(g_client_threads_mutex);
+                g_client_fds.erase(fd);
+                g_client_threads.fetch_sub(1, std::memory_order_acq_rel);
+            }
+            g_client_threads_cv.notify_all();
         }
     } guard{client_fd};
 
@@ -845,7 +861,7 @@ static void handle_client(int client_fd) {
         if (op == 0x41) { // ENGINE_INFO
             char meta_buf[256];
             snprintf(meta_buf, sizeof(meta_buf), R"({"engine":"llama-shim","abi":1,"model_loaded":%s,"slots":%zu})",
-                     (g_model ? "true" : "false"), g_n_slots);
+                     (g_model.load() ? "true" : "false"), g_n_slots);
             std::string meta = meta_buf;
             uint8_t rh[12];
             rh[0] = 0; // Ok
@@ -877,7 +893,7 @@ static void handle_client(int client_fd) {
             // Resolve the trace field into prompt token IDs. DecodeMode bit 0
             // (kTokenIds) means the trace is little-endian int32 token IDs the
             // Main already produced — prefill them directly, no re-tokenization.
-            const int32_t n_vocab_exec = llama_vocab_n_tokens(g_vocab);
+            const int32_t n_vocab_exec = llama_vocab_n_tokens(g_vocab.load());
             std::vector<llama_token> prompt_tokens;
             bool exec_bad_request = false;
             if ((decode_mode & 0x01) != 0) {
@@ -900,7 +916,7 @@ static void handle_client(int client_fd) {
             } else {
                 std::string prompt((const char *)trace.data(), trace_size);
                 std::vector<llama_token> tmp(size_t(n_vocab_exec) + 16);
-                int32_t n_prompt = llama_tokenize(g_vocab, prompt.c_str(), (int32_t)prompt.size(),
+                int32_t n_prompt = llama_tokenize(g_vocab.load(), prompt.c_str(), (int32_t)prompt.size(),
                                                   tmp.data(), (int32_t)tmp.size(), true, false);
                 if (n_prompt <= 0) {
                     fprintf(stderr, "[shim] tokenize failed (%d)\n", n_prompt);
@@ -933,10 +949,10 @@ static void handle_client(int client_fd) {
 
             {
                 std::lock_guard<std::mutex> lk(g_inbox_mutex);
-                if (!g_running.load(std::memory_order_acquire)) break;
+                if (g_sigterm || !g_running.load(std::memory_order_acquire)) break;
                 g_inbox_jobs.push_back(job);
+                g_inbox_cv.notify_one();
             }
-            g_inbox_cv.notify_one();
 
             // Drain bounded egress queue to client_fd.
             std::vector<uint8_t> frame;
@@ -947,7 +963,10 @@ static void handle_client(int client_fd) {
                     write_ok = false;
                     job->cancel.store(true, std::memory_order_release);
                     job->egress.mark_writer_closed();
-                    g_inbox_cv.notify_one();
+                    {
+                        std::lock_guard<std::mutex> lk(g_inbox_mutex);
+                        g_inbox_cv.notify_one();
+                    }
                     break;
                 }
             }
@@ -968,7 +987,10 @@ static void handle_client(int client_fd) {
                 if (g_aborted.size() > 1024) g_aborted.clear();   // late aborts are never consumed
                 g_aborted.insert(request_id);
             }
-            g_inbox_cv.notify_one();
+            {
+                std::lock_guard<std::mutex> lk(g_inbox_mutex);
+                g_inbox_cv.notify_one();
+            }
             uint8_t rh[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             if (!write_all(client_fd, rh, sizeof(rh))) break;
             continue;
@@ -989,8 +1011,8 @@ static void handle_client(int client_fd) {
             {
                 std::lock_guard<std::mutex> lock(g_inbox_mutex);
                 g_evict_queue.push_back((int)slot_id);
+                g_inbox_cv.notify_one();
             }
-            g_inbox_cv.notify_one();
             uint8_t rh[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
             if (!write_all(client_fd, rh, sizeof(rh))) break;
             continue;
@@ -1047,12 +1069,12 @@ int main(int argc, char ** argv) {
     llama_model_params mp = llama_model_default_params();
     mp.n_gpu_layers = n_gpu_layers;
 
-    g_model = llama_model_load_from_file(model_path, mp);
-    if (!g_model) {
+    g_model.store(llama_model_load_from_file(model_path, mp));
+    if (!g_model.load()) {
         fprintf(stderr, "[shim] failed to load model: %s\n", model_path);
         return 1;
     }
-    g_vocab = llama_model_get_vocab(g_model);
+    g_vocab.store(llama_model_get_vocab(g_model.load()));
 
     llama_context_params cp = llama_context_default_params();
     cp.n_ctx           = (uint32_t)n_ctx;
@@ -1061,29 +1083,31 @@ int main(int argc, char ** argv) {
     cp.n_threads       = n_threads;
     cp.n_threads_batch = n_threads;
 
-    g_ctx = llama_init_from_model(g_model, cp);
+    g_ctx = llama_init_from_model(g_model.load(), cp);
     if (!g_ctx) {
         fprintf(stderr, "[shim] failed to create context\n");
-        llama_model_free(g_model);
+        llama_model_free(g_model.load());
+        g_model.store(nullptr);
         return 1;
     }
 
     g_n_slots   = size_t(n_slots);
     g_n_ctx_seq = llama_n_ctx_seq(g_ctx);
     g_slots.resize(g_n_slots);
-    g_needs_ckpt = llama_model_is_hybrid(g_model) || llama_model_is_recurrent(g_model);
+    g_needs_ckpt = llama_model_is_hybrid(g_model.load()) || llama_model_is_recurrent(g_model.load());
     if (const char * ts_path = getenv("HYDRA_SHIM_TOKEN_TS")) g_token_ts = fopen(ts_path, "w");
     fprintf(stderr, "[shim] slots=%d ctx_per_slot=%u checkpoints=%s max_egress=%zu\n",
             n_slots, g_n_ctx_seq, g_needs_ckpt ? "on" : "off", g_max_egress_frames);
 
     fprintf(stderr, "[shim] model loaded: %s (ctx=%u, n_gpu_layers=%d, n_vocab=%d)\n",
-            model_path, llama_n_ctx(g_ctx), n_gpu_layers, llama_vocab_n_tokens(g_vocab));
+            model_path, llama_n_ctx(g_ctx), n_gpu_layers, llama_vocab_n_tokens(g_vocab.load()));
 
     int listen_fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listen_fd < 0) {
         perror("socket");
         llama_free(g_ctx);
-        llama_model_free(g_model);
+        llama_model_free(g_model.load());
+        g_model.store(nullptr);
         llama_backend_free();
         return 1;
     }
@@ -1095,14 +1119,16 @@ int main(int argc, char ** argv) {
     if (bind(listen_fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
         perror("bind"); close(listen_fd);
         llama_free(g_ctx);
-        llama_model_free(g_model);
+        llama_model_free(g_model.load());
+        g_model.store(nullptr);
         llama_backend_free();
         return 1;
     }
     if (listen(listen_fd, 64) < 0) {
         perror("listen"); close(listen_fd); unlink(uds_path);
         llama_free(g_ctx);
-        llama_model_free(g_model);
+        llama_model_free(g_model.load());
+        g_model.store(nullptr);
         llama_backend_free();
         return 1;
     }
@@ -1113,34 +1139,59 @@ int main(int argc, char ** argv) {
     // Poll with a timeout: signal() restarts a blocked accept(), and SIGTERM may
     // land on a client thread, so a bare accept() would keep the VRAM until the
     // next connection arrives.
-    while (g_running.load(std::memory_order_acquire)) {
+    while (!g_sigterm && g_running.load(std::memory_order_acquire)) {
         struct pollfd pfd{listen_fd, POLLIN, 0};
         if (poll(&pfd, 1, 200) <= 0) continue;
         int client_fd = accept(listen_fd, nullptr, nullptr);
         if (client_fd < 0) {
-            if (g_running.load(std::memory_order_acquire)) perror("accept");
+            if (!g_sigterm && g_running.load(std::memory_order_acquire)) perror("accept");
             continue;
         }
+        {
+            std::lock_guard<std::mutex> lk(g_client_threads_mutex);
+            g_client_fds.insert(client_fd);
+            g_client_thread_objects.push_back(std::thread(handle_client, client_fd));
+        }
         g_client_threads.fetch_add(1, std::memory_order_acq_rel);
-        std::thread(handle_client, client_fd).detach();
     }
 
+    g_running.store(false, std::memory_order_release);
     close(listen_fd);
     unlink(uds_path);
 
     // Wake and join the scheduler thread before freeing g_ctx / g_model.
-    g_inbox_cv.notify_all();
+    // Hold g_inbox_mutex while setting the mutex-guarded shutdown flag so the
+    // scheduler's wait predicate observes it under the lock (no lost wakeup).
+    {
+        std::lock_guard<std::mutex> lk(g_inbox_mutex);
+        g_shutdown = true;
+        g_inbox_cv.notify_all();
+    }
     scheduler_thread.join();
 
-    // Wait briefly for detached handle_client threads (which poll g_running) to exit
-    // before freeing g_model/g_vocab.
-    for (int i = 0; i < 50 && g_client_threads.load(std::memory_order_acquire) > 0; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    // Shut down all live client fds so handle_client threads unblock, then join
+    // every spawned thread before freeing g_ctx/g_model (no detached threads).
+    std::vector<std::thread> to_join;
+    {
+        std::lock_guard<std::mutex> lk(g_client_threads_mutex);
+        for (int fd : g_client_fds) {
+            shutdown(fd, SHUT_RDWR);
+        }
+        to_join.swap(g_client_thread_objects);
+    }
+    for (auto & t : to_join) {
+        if (t.joinable()) t.join();
+    }
+    {
+        std::unique_lock<std::mutex> lk(g_client_threads_mutex);
+        g_client_threads_cv.wait(lk, [] {
+            return g_client_threads.load(std::memory_order_acquire) == 0;
+        });
     }
 
     if (g_token_ts) { fclose(g_token_ts); g_token_ts = nullptr; }
     if (g_ctx) { llama_free(g_ctx); g_ctx = nullptr; }
-    if (g_model) { llama_model_free(g_model); g_model = nullptr; }
+    if (g_model.load()) { llama_model_free(g_model.load()); g_model.store(nullptr); }
     llama_backend_free();
     return 0;
 }
