@@ -25,10 +25,15 @@ public class HydraHeadWorker : IAsyncDisposable
     private int _maxConcurrentSlots = 4;
     private readonly bool _slotsExplicit;
     private readonly long _totalVramBytes;
+    private readonly TimeSpan _heartbeatInterval;
     private int _activeSlots;
+    private int _disposed;
+
+    internal int ActiveSlots => Volatile.Read(ref _activeSlots);
 
     public HydraHeadWorker(string coreHost, int corePort, string engineUdsPath, string headRpcUdsPath,
-        long totalVramBytes = 12L * 1024 * 1024 * 1024, string? headId = null, int? maxConcurrentSlots = null)
+        long totalVramBytes = 12L * 1024 * 1024 * 1024, string? headId = null, int? maxConcurrentSlots = null,
+        IEngineAdapter? engineAdapter = null, TimeSpan? heartbeatInterval = null)
     {
         _slotsExplicit = maxConcurrentSlots.HasValue;
         if (maxConcurrentSlots.HasValue) _maxConcurrentSlots = Math.Max(1, maxConcurrentSlots.Value);
@@ -38,6 +43,8 @@ public class HydraHeadWorker : IAsyncDisposable
         _engineUdsPath = engineUdsPath;
         _headRpcUdsPath = headRpcUdsPath;
         _totalVramBytes = totalVramBytes;
+        _engineAdapter = engineAdapter;
+        _heartbeatInterval = heartbeatInterval ?? TimeSpan.FromSeconds(5);
         _bootId = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
         _startTime = DateTime.UtcNow;
     }
@@ -147,7 +154,7 @@ public class HydraHeadWorker : IAsyncDisposable
     private async Task InitializeEngineAdapterAsync(CancellationToken ct)
     {
         Console.WriteLine($"[Head] Initializing engine adapter for {_engineUdsPath}");
-        _engineAdapter = new LlamaShimAdapter(_engineUdsPath);
+        _engineAdapter ??= new LlamaShimAdapter(_engineUdsPath);
         await _engineAdapter.StartAsync(ct);
         if (!_slotsExplicit && _engineAdapter is IEngineAdapter adapter)
         {
@@ -199,7 +206,7 @@ public class HydraHeadWorker : IAsyncDisposable
         {
             try
             {
-                await Task.Delay(TimeSpan.FromSeconds(5), ct);
+                await Task.Delay(_heartbeatInterval, ct);
                 // No heartbeat without an engine: Core drops this Head from routing
                 // and takes it back on the first heartbeat after the engine returns.
                 if (_engineAdapter is ITokenTraceAdapter engine && !await engine.ProbeAsync(ct))
@@ -286,6 +293,7 @@ public class HydraHeadWorker : IAsyncDisposable
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _stopCts.Cancel();
         if (_rpcServer is not null) await _rpcServer.DisposeAsync();
         if (_engineAdapter is not null) await _engineAdapter.DisposeAsync();

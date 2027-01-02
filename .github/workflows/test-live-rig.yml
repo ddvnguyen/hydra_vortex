@@ -13,6 +13,20 @@ on:
           - engineparity
           - both
           - smoke
+          - v2-gate
+      v2-gate-models:
+        description: "Optional comma-separated models for v2-gate multi-model soak (blank = default model)"
+        required: false
+        default: ""
+        type: string
+      v2-gate-fault-mode:
+        description: "Fault-injection mode for v2-gate (none | cancel)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - cancel
 
 permissions:
   contents: read
@@ -73,6 +87,27 @@ jobs:
           STORE_HOST: 127.0.0.1
           STORE_PORT: "9500"
 
+      - name: Run V2 Dual-Head Gate (HYDRA_V2_GATE=1)
+        if: inputs.tier == 'v2-gate'
+        run: |
+          mkdir -p TestResults
+          dotnet test src/core/Tests.LiveRig/ -c Release --no-build --nologo -v normal \
+            --settings src/Hydra.runsettings \
+            --filter "FullyQualifiedName~V2DualHeadGateTests" \
+            --logger "trx;LogFileName=v2-gate.trx" \
+            --results-directory TestResults/
+        env:
+          COORD_URL: http://localhost:9000
+          LLAMA_RTX_URL: http://localhost:8080
+          LLAMA_P100_URL: http://192.168.122.21:8086
+          COORD_METRICS_URL: http://localhost:9501/metrics
+          STORE_HOST: 127.0.0.1
+          STORE_PORT: "9500"
+          HYDRA_V2_GATE: "1"
+          HYDRA_V2_GATE_REPORT: TestResults/v2-gate-report.json
+          HYDRA_V2_GATE_MODELS: ${{ inputs.v2-gate-models }}
+          HYDRA_V2_GATE_FAULT_MODE: ${{ inputs.v2-gate-fault-mode }}
+
       - name: Run EngineParity tests (Tier 3)
         if: inputs.tier == 'engineparity' || inputs.tier == 'both'
         run: |
@@ -100,5 +135,7 @@ jobs:
         if: always()
         with:
           name: live-rig-results-${{ github.run_number }}
-          path: TestResults/*.trx
+          path: |
+            TestResults/*.trx
+            TestResults/*.json
           retention-days: 30

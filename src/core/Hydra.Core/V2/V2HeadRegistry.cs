@@ -25,6 +25,13 @@ public sealed class V2HeadRegistry
     /// <summary>A Head that misses this window (4 heartbeats) is not routable.</summary>
     public static readonly TimeSpan StaleAfter = TimeSpan.FromSeconds(20);
 
+    private readonly long _staleAfterMs;
+
+    public V2HeadRegistry(TimeSpan? staleAfter = null)
+    {
+        _staleAfterMs = (long)(staleAfter ?? StaleAfter).TotalMilliseconds;
+    }
+
     private sealed class State
     {
         public required V2HeadInfo Info;
@@ -107,10 +114,10 @@ public sealed class V2HeadRegistry
         lock (_gate) _heads.Remove(id);
     }
 
-    private static V2HeadInfo Project(State s) => s.Info with
+    private V2HeadInfo Project(State s) => s.Info with
     {
         FreeSlots = Math.Max(0, s.Capacity - s.InFlight),
-        Healthy = s.Info.Healthy && Environment.TickCount64 - s.LastSeen < (long)StaleAfter.TotalMilliseconds,
+        Healthy = s.Info.Healthy && Environment.TickCount64 - s.LastSeen < _staleAfterMs,
     };
 
     private sealed class Lease(V2HeadRegistry owner, string id) : IDisposable
