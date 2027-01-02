@@ -13,7 +13,8 @@ public sealed record V2HeadInfo(
     string? Host = null,
     int RpcPort = 0,
     string? SocketPath = null,
-    string? Endpoint = null);
+    string? Endpoint = null,
+    ulong BootId = 0);
 
 /// <summary>
 /// Live Heads. Main is the only dispatcher, so between heartbeats the free-slot
@@ -36,17 +37,29 @@ public sealed class V2HeadRegistry
     private readonly object _gate = new();
     private readonly Dictionary<string, State> _heads = new(StringComparer.Ordinal);
 
+    /// <summary>Raised when an already-known Head re-registers with a different
+    /// non-zero BootId (indicating engine/KV state loss).</summary>
+    public event Action<string>? HeadRebooted;
+
     public void Register(V2HeadInfo head)
     {
         if (string.IsNullOrWhiteSpace(head.Id)) throw new ArgumentException("head id is required", nameof(head));
+        bool rebooted = false;
         lock (_gate)
         {
-            var inFlight = _heads.TryGetValue(head.Id, out var old) ? old.InFlight : 0;
+            var inFlight = 0;
+            if (_heads.TryGetValue(head.Id, out var old))
+            {
+                inFlight = old.InFlight;
+                rebooted = old.Info.BootId != 0 && head.BootId != 0 && old.Info.BootId != head.BootId;
+            }
             _heads[head.Id] = new State
             {
                 Info = head, InFlight = inFlight, Capacity = head.FreeSlots, LastSeen = Environment.TickCount64,
             };
         }
+        if (rebooted)
+            HeadRebooted?.Invoke(head.Id);
     }
 
     public bool Heartbeat(string id, int freeSlots, bool healthy)

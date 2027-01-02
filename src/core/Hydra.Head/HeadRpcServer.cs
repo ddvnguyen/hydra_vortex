@@ -90,7 +90,7 @@ internal sealed class HeadRpcServer : RpcServer
         using var json = JsonDocument.Parse(payload);
         var root = json.RootElement;
 
-        ulong requestId = StableRequestId(key);
+        ulong requestId = HydraV2Codec.StableRequestId(key);
         int maxTokens = root.TryGetProperty("max_tokens", out var m) && m.ValueKind == JsonValueKind.Number
             ? m.GetInt32() : 32;
         float temperature = root.TryGetProperty("temperature", out var t) && t.ValueKind == JsonValueKind.Number
@@ -134,23 +134,47 @@ internal sealed class HeadRpcServer : RpcServer
         // Accepted: Ok header + JSON meta, then the shim's own framing relayed
         // as is: [u32 len][28B TokenEvent + text bytes]*, [u32 0].
         var accepted = false;
+        using var reqCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var watchCts = CancellationTokenSource.CreateLinkedTokenSource(reqCts.Token);
+        var abortSent = 0;
+
+        async Task TriggerAbortOnceAsync()
+        {
+            if (Interlocked.Exchange(ref abortSent, 1) != 0) return;
+            try
+            {
+                using var abortTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                await _worker.AbortViaAdapterAsync(requestId, reason: 1, abortTimeout.Token);
+            }
+            catch (Exception ex)
+            {
+                Console.WriteLine($"[HeadRpc] ABORT forward failed for id={requestId}: {ex.Message}");
+            }
+        }
+
+        var eofWatchTask = WatchClientDisconnectAsync(reader, requestId, reqCts, TriggerAbortOnceAsync, watchCts.Token);
         try
         {
             await foreach (var token in _worker.ExecuteViaAdapterAsync(requestId, exec, trace, async info =>
             {
                 var meta = JsonSerializer.Serialize(new { slot_id = info.SlotId, cached_tokens = info.CachedTokens, evicted_slot = info.EvictedSlot });
                 accepted = true;
-                await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, (uint)Encoding.UTF8.GetByteCount(meta), 0, ct);
-                await WriteMetaAsync(writer, meta, ct);
-            }, ct))
+                await WriteResponseHeaderAsync(writer, (byte)StatusCode.Ok, (uint)Encoding.UTF8.GetByteCount(meta), 0, reqCts.Token);
+                await WriteMetaAsync(writer, meta, reqCts.Token);
+            }, reqCts.Token))
             {
                 var frame = new byte[4 + HydraV2Abi.TokenEventSize + token.Text.Length];
                 BinaryPrimitives.WriteUInt32LittleEndian(frame, (uint)(frame.Length - 4));
                 HydraV2Codec.WriteTokenEvent(frame.AsSpan(4, HydraV2Abi.TokenEventSize), token.Event);
                 token.Text.Span.CopyTo(frame.AsSpan(4 + HydraV2Abi.TokenEventSize));
-                await WritePayloadAsync(writer, frame, ct);
+                await WritePayloadAsync(writer, frame, reqCts.Token);
             }
-            await WritePayloadAsync(writer, new byte[4], ct);
+            await WritePayloadAsync(writer, new byte[4], reqCts.Token);
+        }
+        catch (OperationCanceledException) when (reqCts.IsCancellationRequested)
+        {
+            Console.WriteLine($"[HeadRpc] EXEC_REQUEST id={requestId} cancelled");
+            await TriggerAbortOnceAsync();
         }
         catch (Exception ex) when (!ct.IsCancellationRequested)
         {
@@ -158,13 +182,60 @@ internal sealed class HeadRpcServer : RpcServer
             if (accepted)
             {
                 // Mid-stream: closing without the zero frame is the failure signal.
+                if (ex is IOException or SocketException)
+                    await TriggerAbortOnceAsync();
                 client.Close();
                 return;
             }
             // Busy = nothing ran here, Core may use another Head.
             var status = ex is EngineUnavailableException ? StatusCode.Busy : StatusCode.Error;
-            await WriteResponseHeaderAsync(writer, (byte)status, (uint)Encoding.UTF8.GetByteCount(ex.Message), 0, ct);
-            await WriteMetaAsync(writer, ex.Message, ct);
+            try
+            {
+                await WriteResponseHeaderAsync(writer, (byte)status, (uint)Encoding.UTF8.GetByteCount(ex.Message), 0, ct);
+                await WriteMetaAsync(writer, ex.Message, ct);
+            }
+            catch
+            {
+                client.Close();
+            }
+        }
+        finally
+        {
+            watchCts.Cancel();
+            try { await eofWatchTask; } catch { }
+        }
+    }
+
+    private static async Task WatchClientDisconnectAsync(
+        PipeReader reader,
+        ulong requestId,
+        CancellationTokenSource reqCts,
+        Func<Task> onDisconnect,
+        CancellationToken watchCt)
+    {
+        try
+        {
+            var result = await reader.ReadAsync(watchCt);
+            if (result.IsCompleted)
+            {
+                Console.WriteLine($"[HeadRpc] Client EOF detected for EXEC_REQUEST id={requestId}; cancelling");
+                reqCts.Cancel();
+                await onDisconnect();
+            }
+            else if (!result.IsCanceled)
+            {
+                // Do not consume bytes belonging to a subsequent pipelined frame.
+                reader.AdvanceTo(result.Buffer.Start, result.Buffer.End);
+            }
+        }
+        catch (OperationCanceledException) when (watchCt.IsCancellationRequested)
+        {
+        }
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            Console.WriteLine($"[HeadRpc] Client socket closed for EXEC_REQUEST id={requestId} ({ex.Message}); cancelling");
+            reqCts.Cancel();
+            await onDisconnect();
         }
     }
 
@@ -180,21 +251,5 @@ internal sealed class HeadRpcServer : RpcServer
             buf[4 * i + 3] = (byte)(v >> 24);
         }
         return buf;
-    }
-
-    /// <summary>Numeric V2 request IDs pass through; string IDs from Main get a
-    /// stable FNV-1a 64-bit so the same request always maps to the same shim id.</summary>
-    private static ulong StableRequestId(string key)
-    {
-        try { return HydraV2Codec.ParseRequestId(key); }
-        catch (InvalidDataException) { }
-
-        ulong hash = 14695981039346656037UL;
-        foreach (byte b in Encoding.UTF8.GetBytes(key))
-        {
-            hash ^= b;
-            hash *= 1099511628211UL;
-        }
-        return hash == 0 ? 1 : hash;
     }
 }

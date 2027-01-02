@@ -716,7 +716,8 @@ public sealed class StoreServer : RpcServer
 				Host: host,
 				RpcPort: rpcPort,
 				SocketPath: socketPath,
-				Endpoint: endpoint);
+				Endpoint: endpoint,
+				BootId: reg.BootId);
 
 			_headRegistry.Register(info);
 

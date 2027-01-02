@@ -5,8 +5,17 @@ After=network.target hydra-core-v2.service
 [Service]
 Type=simple
 Environment=HYDRA_V2_ENABLED=true
+Environment=HYDRA_SHIM_BIN=/opt/hydra/bin/llama_shim
+Environment=HYDRA_SHIM_MODEL=/mnt/SSD/models/model.gguf
+Environment=HYDRA_SHIM_CTX=32768
+Environment=HYDRA_SHIM_SLOTS=8
+Environment=HYDRA_SHIM_GPU_LAYERS=99
+Environment=HYDRA_SHIM_SHM=/hydra-shim-%i
+EnvironmentFile=-/etc/hydra/head-%i.env
 # Instance name encodes head id; example: hydra-head-v2@rtx3060.service
-ExecStart=/usr/bin/taskset -c 4-7 /opt/hydra/bin/Hydra.Head localhost 9500 %t/hydra/llama-shim-%i.sock %t/hydra/hydra-head-%i.sock --head-id %i --slots 8
+ExecStart=/usr/bin/taskset -c 4-7 /opt/hydra/bin/Hydra.Head localhost 9500 %t/hydra/llama-shim-%i.sock %t/hydra/hydra-head-%i.sock --head-id %i --slots ${HYDRA_SHIM_SLOTS} --shim-bin ${HYDRA_SHIM_BIN} --shim-model ${HYDRA_SHIM_MODEL} --shim-gpu-layers ${HYDRA_SHIM_GPU_LAYERS} --shim-ctx ${HYDRA_SHIM_CTX} --shim-slots ${HYDRA_SHIM_SLOTS} --shim-shm ${HYDRA_SHIM_SHM}
+KillMode=mixed
+TimeoutStopSec=15
 Restart=on-failure
 RestartSec=5
 StandardOutput=journal
